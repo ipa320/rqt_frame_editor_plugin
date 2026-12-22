@@ -1,9 +1,27 @@
 <?xml version="1.0"?>
 
 <launch>
-    <node pkg="rqt_gui" type="rqt_gui" name="frame_editor"
-        args="--standalone frame_editor --args -s --load '$(find frame_editor)/etc/frames.yaml' --rate 200 --filter_style grey"
-        output="screen"/>
+    <arg name="rviz_follow_rows" default="false"/>
+    <arg name="filter_style" default="grey"/>
+    <arg name="demo_external_frames" default="true"/>
 
-    <node pkg="rviz" type="rviz" name="rviz" args="-d $(find frame_editor)/etc/frame_editor.rviz"/>
+    <node pkg="rqt_gui" type="rqt_gui" name="frame_editor"
+        args="--standalone frame_editor --args -s --load '$(find frame_editor)/etc/frames.yaml' --rate 200 --filter_style $(arg filter_style)"
+        output="screen">
+        <param name="rviz_follow_rows" type="bool" value="$(arg rviz_follow_rows)"/>
+    </node>
+
+    <node pkg="rviz" type="rviz" name="rviz" unless="$(arg rviz_follow_rows)" args="-d $(find frame_editor)/etc/frame_editor.rviz"/>
+
+    <node pkg="rviz" type="rviz" name="rviz" if="$(arg rviz_follow_rows)" args="-d $(find frame_editor)/etc/frame_editor_follow_rows.rviz"/>
+
+    <node pkg="tf2_ros" type="static_transform_publisher" name="external_camera_tf"
+        if="$(arg demo_external_frames)"
+        args="1.3 1.4 0.9 0 0 0 world external_camera"/>
+    <node pkg="tf2_ros" type="static_transform_publisher" name="external_tool_tf"
+        if="$(arg demo_external_frames)"
+        args="1.3 -0.6 0.65 0 0 0 world external_tool"/>
+    <node pkg="tf2_ros" type="static_transform_publisher" name="external_sensor_tf"
+        if="$(arg demo_external_frames)"
+        args="2.6 0.5 0.45 0 0 0 world external_sensor"/>
 </launch>

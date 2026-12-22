@@ -29,3 +29,49 @@ frames:
     parent: frame1
     position: {x: 0.47346997261047363, y: -0.20000000298023224, z: 0.30000001192092896}
     style: sphere
+  frame_box:
+    data:
+      color: [0.9, 0.45, 0.1, 0.8]
+      height: 0.25
+      length: 0.35
+      width: 0.25
+    orientation: {w: 1.0, x: 0.0, y: 0.0, z: 0.0}
+    parent: frame1
+    position: {x: 0.0, y: -0.95, z: 0.25}
+    style: cube
+  frame_plate:
+    data:
+      color: [0.2, 0.7, 0.3, 0.8]
+      length: 0.45
+      width: 0.35
+    orientation: {w: 1.0, x: 0.0, y: 0.0, z: 0.0}
+    parent: frame1
+    position: {x: 0.0, y: 0.95, z: 0.2}
+    style: plane
+  arm_base:
+    orientation: {w: 1.0, x: 0.0, y: 0.0, z: 0.0}
+    parent: world
+    position: {x: 1.8, y: 0.5, z: 0.5}
+    style: none
+    group: arm_a
+  arm_left:
+    orientation: {w: 1.0, x: 0.0, y: 0.0, z: 0.0}
+    parent: arm_base
+    position: {x: 0.0, y: 0.4, z: 0.0}
+    style: none
+    group: arm_a
+  arm_right:
+    orientation: {w: 1.0, x: 0.0, y: 0.0, z: 0.0}
+    parent: arm_base
+    position: {x: 0.0, y: -0.4, z: 0.0}
+    style: none
+    group: arm_a
+  arm_camera:
+    data:
+      color: [0.9, 0.4, 0.1, 0.8]
+      diameter: 0.25
+    orientation: {w: 1.0, x: 0.0, y: 0.0, z: 0.0}
+    parent: arm_base
+    position: {x: 0.35, y: 0.0, z: 0.25}
+    style: sphere
+    group: arm_a

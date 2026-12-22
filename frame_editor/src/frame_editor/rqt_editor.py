@@ -11,7 +11,7 @@ import tf2_ros
 from python_qt_binding import loadUi, QtCore, QtWidgets
 from python_qt_binding.QtWidgets import QWidget, QTreeWidgetItem, QTreeWidget, QProgressBar
 from python_qt_binding.QtCore import Slot, Qt, QTimer
-from python_qt_binding.QtGui import QColor
+from python_qt_binding.QtGui import QColor, QIcon
 
 from frame_editor.editor import Frame, FrameEditor
 from frame_editor.commands import *
@@ -71,6 +71,39 @@ class FrameEditorGUI(ProjectPlugin, Interface):
 
         self.editor.parse_args(context.argv())
         self.editor.init_views()
+
+        if rospy.get_param('~rviz_follow_rows', False):
+            try:
+                self.editor.interface_markers.enable_follow_rows()
+            except Exception:
+                self.editor.shutdown()
+                raise
+
+        self._editable_color = self._read_color_setting(
+            'editable_frame_color', '#0033cc')
+        self._external_color = self._read_color_setting(
+            'external_frame_color', '#d95900')
+        self._show_axes = self._read_bool_setting('rviz_show_axes', True)
+        self._show_shapes = self._read_bool_setting('rviz_show_shapes', True)
+        self._show_names = self._read_bool_setting('rviz_show_names', True)
+        self._include_external = self._read_bool_setting(
+            'rviz_include_external', True)
+        self._axis_scale = self._read_float_setting(
+            'rviz_axis_scale', 1.0, 0.05, 10.0)
+        self._overlay_alpha = self._read_float_setting(
+            'rviz_overlay_alpha', 1.0, 0.0, 1.0)
+        self._set_overlay_controls()
+
+        saved_reference = self.settings.value('reference_frame', 'world')
+        if saved_reference is not None and str(saved_reference) != '':
+            self._set_reference_frame_choice(str(saved_reference))
+
+        saved_filter_style = self.settings.value('filter_style', None)
+        if saved_filter_style in ('grey', 'hide'):
+            self.editor.filter_style = str(saved_filter_style)
+        self._set_filter_style_choice(self.editor.filter_style)
+        self._apply_colors(refresh=False)
+        self._apply_overlay_settings()
 
         # Update filename display
         self.update_current_filename()
@@ -132,7 +165,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         widget.btn_set_b.clicked.connect(self.btn_set_b_clicked)
         widget.btn_set_c.clicked.connect(self.btn_set_c_clicked)
 
-        widget.searchLine.textChanged.connect(self.update_search_suggestions)
+        widget.searchLine.textChanged.connect(self.update_frame_list)
         widget.search_tf.textChanged.connect(self.update_tf_list)
 
         widget.btn_reset_position_rel.clicked.connect(self.btn_reset_position_rel_clicked)
@@ -147,24 +180,291 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         widget.txt_b.editingFinished.connect(self.b_valueChanged)
         widget.txt_c.editingFinished.connect(self.c_valueChanged)
 
-        widget.txt_group.returnPressed.connect(self.group_valueChanged)
+        widget.combo_group.lineEdit().returnPressed.connect(
+            self.group_valueChanged)
+        widget.combo_group.activated.connect(self.group_valueChanged)
         widget.txt_name.returnPressed.connect(self.frameName_valueChanged)
 
         widget.btn_rad.toggled.connect(self.update_fields)
 
         widget.combo_style.currentIndexChanged.connect(self.frame_style_changed)
-        widget.combo_reference_frame.currentIndexChanged.connect(self.reference_frame_changed)
 
         self.editor.topology_warning_changed.connect(self.update_topology_warning)
 
         self._absolute_timer = QtCore.QTimer(widget)
         self._absolute_timer.setInterval(200)
         self._absolute_timer.timeout.connect(self.update_absolute_fields)
+        self._absolute_timer.timeout.connect(self.update_measurement)
 
         self.last_selected_frame = None
         widget.pinned_box.setEnabled(False)
 
+        self.settings_dialog = self._create_settings_dialog(widget)
+
         return widget
+
+    def create_menus(self):
+        super(FrameEditorGUI, self).create_menus()
+        settings_action = QtWidgets.QAction("Settings", self)
+        settings_action.setIcon(QIcon.fromTheme("preferences-system"))
+        settings_action.setStatusTip("Open frame editor settings")
+        settings_action.triggered.connect(self.show_settings)
+        tool_bar = self.widget.mainToolBar
+        tool_bar.addSeparator()
+        tool_bar.addAction(settings_action)
+
+    def _create_settings_dialog(self, parent):
+        dialog = QtWidgets.QDialog(parent)
+        dialog.setWindowTitle("Frame Editor Settings")
+        dialog.setModal(False)
+        layout = QtWidgets.QFormLayout(dialog)
+
+        reference_combo = QtWidgets.QComboBox(dialog)
+        dialog.combo_reference_frame = reference_combo
+        reference_combo.setObjectName("combo_reference_frame")
+        reference_combo.setEditable(False)
+        reference_combo.setToolTip(
+            "Reference frame used for the Absolute Pose values")
+        reference_combo.addItem("world")
+        layout.addRow("Reference frame:", reference_combo)
+
+        filter_combo = QtWidgets.QComboBox(dialog)
+        dialog.combo_filter_style = filter_combo
+        filter_combo.setObjectName("combo_filter_style")
+        filter_combo.setEditable(False)
+        filter_combo.setToolTip(
+            "Search filter style: grey dims non-matching rows, hide removes them")
+        filter_combo.addItems(["grey", "hide"])
+        layout.addRow("Filter style:", filter_combo)
+
+        self._editable_color = QColor('#0033cc')
+        self._external_color = QColor('#d95900')
+        self._editable_color_button = QtWidgets.QPushButton(dialog)
+        self._editable_color_button.setToolTip(
+            "Color used for editable frame labels and TF rows")
+        layout.addRow("Editable frame color:", self._editable_color_button)
+        self._external_color_button = QtWidgets.QPushButton(dialog)
+        self._external_color_button.setToolTip(
+            "Color used for non-editable external frames")
+        layout.addRow("Non-editable frame color:", self._external_color_button)
+
+        overlay_group = QtWidgets.QGroupBox("RViz overlay", dialog)
+        overlay_layout = QtWidgets.QFormLayout(overlay_group)
+        self._show_axes_checkbox = QtWidgets.QCheckBox(
+            "Show frame axes", overlay_group)
+        self._show_axes_checkbox.setChecked(True)
+        self._show_axes_checkbox.setToolTip(
+            "Show RGB axes for frames listed by this editor in RViz")
+        overlay_layout.addRow(self._show_axes_checkbox)
+        self._show_shapes_checkbox = QtWidgets.QCheckBox(
+            "Show frame shapes", overlay_group)
+        self._show_shapes_checkbox.setChecked(True)
+        self._show_shapes_checkbox.setToolTip(
+            "Show styled shapes (sphere, box, cylinder, mesh) in RViz")
+        overlay_layout.addRow(self._show_shapes_checkbox)
+        self._show_names_checkbox = QtWidgets.QCheckBox(
+            "Show frame names", overlay_group)
+        self._show_names_checkbox.setChecked(True)
+        self._show_names_checkbox.setToolTip(
+            "Show text labels for frames in RViz")
+        overlay_layout.addRow(self._show_names_checkbox)
+        self._include_external_checkbox = QtWidgets.QCheckBox(
+            "Include external TF frames", overlay_group)
+        self._include_external_checkbox.setChecked(True)
+        self._include_external_checkbox.setToolTip(
+            "Also draw axes and names for non-editable TF frames visible in the "
+            "right tree; turn off for very large TF catalogs")
+        overlay_layout.addRow(self._include_external_checkbox)
+        self._axis_scale_spin = QtWidgets.QDoubleSpinBox(overlay_group)
+        self._axis_scale_spin.setRange(0.05, 10.0)
+        self._axis_scale_spin.setDecimals(2)
+        self._axis_scale_spin.setSingleStep(0.1)
+        self._axis_scale_spin.setValue(1.0)
+        self._axis_scale_spin.setToolTip(
+            "Scale factor for RViz axes and frame labels (1.0 = default size)")
+        overlay_layout.addRow("Axis scale:", self._axis_scale_spin)
+        self._overlay_alpha_spin = QtWidgets.QDoubleSpinBox(overlay_group)
+        self._overlay_alpha_spin.setRange(0.0, 1.0)
+        self._overlay_alpha_spin.setDecimals(2)
+        self._overlay_alpha_spin.setSingleStep(0.05)
+        self._overlay_alpha_spin.setValue(1.0)
+        self._overlay_alpha_spin.setToolTip(
+            "Opacity of RViz frame markers (1.0 = fully opaque)")
+        overlay_layout.addRow("Overlay alpha:", self._overlay_alpha_spin)
+        layout.addRow(overlay_group)
+
+        self._show_axes = True
+        self._show_shapes = True
+        self._show_names = True
+        self._include_external = True
+        self._axis_scale = 1.0
+        self._overlay_alpha = 1.0
+
+        button_box = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Close, parent=dialog)
+        button_box.rejected.connect(dialog.reject)
+        layout.addRow(button_box)
+
+        reference_combo.currentIndexChanged.connect(
+            self.reference_frame_changed)
+        filter_combo.currentIndexChanged.connect(self.filter_style_changed)
+        self._editable_color_button.clicked.connect(
+            self._choose_editable_color)
+        self._external_color_button.clicked.connect(
+            self._choose_external_color)
+        self._show_axes_checkbox.toggled.connect(
+            self._overlay_settings_changed)
+        self._show_shapes_checkbox.toggled.connect(
+            self._overlay_settings_changed)
+        self._show_names_checkbox.toggled.connect(
+            self._overlay_settings_changed)
+        self._include_external_checkbox.toggled.connect(
+            self._overlay_settings_changed)
+        self._axis_scale_spin.valueChanged.connect(
+            self._overlay_settings_changed)
+        self._overlay_alpha_spin.valueChanged.connect(
+            self._overlay_settings_changed)
+        self._update_color_button(
+            self._editable_color_button, self._editable_color)
+        self._update_color_button(
+            self._external_color_button, self._external_color)
+        return dialog
+
+    def show_settings(self):
+        if not hasattr(self, 'settings_dialog') or self.settings_dialog is None:
+            return
+        self.settings_dialog.show()
+        self.settings_dialog.raise_()
+        self.settings_dialog.activateWindow()
+
+    def _read_color_setting(self, key, default_hex):
+        value = self.settings.value(key, None)
+        color = QColor(str(value)) if value else QColor(default_hex)
+        if not color.isValid():
+            color = QColor(default_hex)
+        return color
+
+    def _read_bool_setting(self, key, default):
+        value = self.settings.value(key, None)
+        if value is None:
+            return bool(default)
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
+
+    def _read_float_setting(self, key, default, minimum, maximum):
+        value = self.settings.value(key, None)
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = float(default)
+        return max(minimum, min(maximum, number))
+
+    def _set_overlay_controls(self):
+        widgets = (
+            self._show_axes_checkbox,
+            self._show_shapes_checkbox,
+            self._show_names_checkbox,
+            self._include_external_checkbox,
+            self._axis_scale_spin,
+            self._overlay_alpha_spin,
+        )
+        blocked = [widget.blockSignals(True) for widget in widgets]
+        try:
+            self._show_axes_checkbox.setChecked(self._show_axes)
+            self._show_shapes_checkbox.setChecked(self._show_shapes)
+            self._show_names_checkbox.setChecked(self._show_names)
+            self._include_external_checkbox.setChecked(self._include_external)
+            self._axis_scale_spin.setValue(self._axis_scale)
+            self._overlay_alpha_spin.setValue(self._overlay_alpha)
+        finally:
+            for widget, was_blocked in zip(widgets, blocked):
+                widget.blockSignals(was_blocked)
+
+    def _overlay_settings_changed(self, *args):
+        if not hasattr(self, 'settings_dialog') or self.settings_dialog is None:
+            return
+        self._show_axes = self._show_axes_checkbox.isChecked()
+        self._show_shapes = self._show_shapes_checkbox.isChecked()
+        self._show_names = self._show_names_checkbox.isChecked()
+        self._include_external = self._include_external_checkbox.isChecked()
+        self._axis_scale = self._axis_scale_spin.value()
+        self._overlay_alpha = self._overlay_alpha_spin.value()
+        self.settings.setValue('rviz_show_axes', self._show_axes)
+        self.settings.setValue('rviz_show_shapes', self._show_shapes)
+        self.settings.setValue('rviz_show_names', self._show_names)
+        self.settings.setValue(
+            'rviz_include_external', self._include_external)
+        self.settings.setValue('rviz_axis_scale', self._axis_scale)
+        self.settings.setValue('rviz_overlay_alpha', self._overlay_alpha)
+        self.settings.sync()
+        self._apply_overlay_settings()
+        if hasattr(self, 'widget') and self.widget is not None:
+            self.update_tf_list_search(self.widget.search_tf.text())
+
+    def _apply_overlay_settings(self):
+        markers = getattr(self.editor, 'interface_markers', None)
+        if markers is None:
+            return
+        markers.configure_overlay(
+            show_axes=self._show_axes,
+            show_shapes=self._show_shapes,
+            show_names=self._show_names,
+            axis_scale=self._axis_scale,
+            alpha=self._overlay_alpha)
+
+    @staticmethod
+    def _update_color_button(button, color):
+        button.setText(color.name())
+        luminance = (
+            0.299 * color.red()
+            + 0.587 * color.green()
+            + 0.114 * color.blue())
+        foreground = '#000000' if luminance > 140 else '#ffffff'
+        button.setStyleSheet(
+            "background-color: {}; color: {};".format(
+                color.name(), foreground))
+
+    def _apply_colors(self, refresh=True):
+        if not hasattr(self, 'settings_dialog') or self.settings_dialog is None:
+            return
+        self._update_color_button(
+            self._editable_color_button, self._editable_color)
+        self._update_color_button(
+            self._external_color_button, self._external_color)
+        markers = getattr(self.editor, 'interface_markers', None)
+        if markers is not None:
+            markers.set_category_colors(
+                (self._editable_color.redF(),
+                 self._editable_color.greenF(),
+                 self._editable_color.blueF()),
+                (self._external_color.redF(),
+                 self._external_color.greenF(),
+                 self._external_color.blueF()))
+        if refresh and hasattr(self, 'widget') and self.widget is not None:
+            self.update_tf_list_search(self.widget.search_tf.text())
+
+    def _choose_editable_color(self, *args):
+        color = QtWidgets.QColorDialog.getColor(
+            self._editable_color, self.settings_dialog,
+            "Editable frame color")
+        if not color.isValid():
+            return
+        self._editable_color = color
+        self.settings.setValue('editable_frame_color', color.name())
+        self.settings.sync()
+        self._apply_colors()
+
+    def _choose_external_color(self, *args):
+        color = QtWidgets.QColorDialog.getColor(
+            self._external_color, self.settings_dialog,
+            "Non-editable frame color")
+        if not color.isValid():
+            return
+        self._external_color = color
+        self.settings.setValue('external_frame_color', color.name())
+        self.settings.sync()
+        self._apply_colors()
 
     @Slot(str)
     def update_topology_warning(self, message):
@@ -249,6 +549,9 @@ class FrameEditorGUI(ProjectPlugin, Interface):
 
     def update_tf_list_search(self, search_query=""):
         list_widget = self.widget.list_tf
+        follow_markers = getattr(self.editor, 'interface_markers', None)
+        follow_rows = follow_markers is not None and follow_markers.follow_rows_enabled
+        matched_tf_names = [] if follow_rows else None
         blocked = list_widget.blockSignals(True)
         try:
             current_item = list_widget.currentItem()
@@ -261,13 +564,18 @@ class FrameEditorGUI(ProjectPlugin, Interface):
                 except RuntimeError:
                     self.last_selected_frame = None
             pinned_names = {}
-            for frame_name, frame in self.editor.frames.items():
-                pinned_item = getattr(frame, 'pinned_frame', None)
-                if pinned_item is not None:
-                    try:
-                        pinned_names[frame_name] = pinned_item.text(0)
-                    except RuntimeError:
-                        frame.pinned_frame = None
+            for frame in self.editor.frames.values():
+                pinned_name = getattr(frame, 'pinned_frame_name', None)
+                if not pinned_name:
+                    pinned_item = getattr(frame, 'pinned_frame', None)
+                    if pinned_item is not None:
+                        try:
+                            pinned_name = pinned_item.text(0)
+                        except RuntimeError:
+                            pinned_name = None
+                if pinned_name:
+                    frame.pinned_frame_name = pinned_name
+                    pinned_names[frame.name] = pinned_name
 
             list_widget.clear()
 
@@ -281,19 +589,25 @@ class FrameEditorGUI(ProjectPlugin, Interface):
 
             items = sorted(self.editor.all_frame_ids(include_temp=False))
             for item in items:
+                is_editable = item in self.editor.frames
                 tree_item = QTreeWidgetItem()
                 tree_item.setText(0, item)
-                if item in self.editor.frames.keys():
+                if is_editable:
                     group = frame_group
                 else:
                     group = other_group
 
                 if search_query.lower() in item.lower() or self.editor.filter_style == "grey":
-                    if self.editor.filter_style == "grey":
-                        if search_query.lower() in item.lower():
-                            tree_item.setForeground(0, QColor(0, 0, 0))
-                        else:
-                            tree_item.setForeground(0, QColor(169, 169, 169))
+                    if (self.editor.filter_style == "grey"
+                            and search_query.lower() not in item.lower()):
+                        tree_item.setForeground(0, QColor(169, 169, 169))
+                    else:
+                        tree_item.setForeground(
+                            0, self._editable_color if is_editable
+                            else self._external_color)
+                    if (follow_rows and not is_editable
+                            and getattr(self, '_include_external', True)):
+                        matched_tf_names.append(item)
                     group.addChild(tree_item)
 
             list_widget.sortItems(0, Qt.AscendingOrder)
@@ -301,6 +615,16 @@ class FrameEditorGUI(ProjectPlugin, Interface):
                 found = self.find_item_in_children(list_widget.invisibleRootItem(), current_name)
                 if found is not None:
                     list_widget.setCurrentItem(found)
+            if list_widget.currentItem() is None:
+                active = self.editor.active_frame
+                pinned_name = (
+                    getattr(active, 'pinned_frame_name', None)
+                    if active is not None else None)
+                if pinned_name:
+                    found = self.find_item_in_children(
+                        list_widget.invisibleRootItem(), pinned_name)
+                    if found is not None:
+                        list_widget.setCurrentItem(found)
             if last_selected_name:
                 found = self.find_item_in_children(
                     list_widget.invisibleRootItem(), last_selected_name)
@@ -314,6 +638,11 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         finally:
             list_widget.blockSignals(blocked)
 
+        if follow_rows:
+            follow_markers.set_follow_tf_rows(matched_tf_names)
+
+        self.update_measurement()
+
     @Slot()
     def update_tf_list(self, *args):
         search_query = self.widget.search_tf.text()
@@ -321,7 +650,9 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.update_reference_frame_list()
 
     def update_reference_frame_list(self):
-        combo = self.widget.combo_reference_frame
+        if not hasattr(self, 'settings_dialog') or self.settings_dialog is None:
+            return
+        combo = self.settings_dialog.combo_reference_frame
         current = combo.currentText() or "world"
         names = set(self.known_frame_names(include_temp=False))
         names.add("world")
@@ -351,22 +682,72 @@ class FrameEditorGUI(ProjectPlugin, Interface):
     @Slot(int)
     def reference_frame_changed(self, index):
         self._reference_status_override = None
+        self.settings.setValue(
+            'reference_frame',
+            self.settings_dialog.combo_reference_frame.currentText())
+        self.settings.sync()
         self.update_absolute_fields()
 
-    def update_frame_list(self, search_query=""):
+    def _set_reference_frame_choice(self, reference):
+        combo = self.settings_dialog.combo_reference_frame
+        blocked = combo.blockSignals(True)
+        try:
+            index = combo.findText(reference)
+            if index < 0:
+                combo.addItem(reference)
+                index = combo.findText(reference)
+            combo.setCurrentIndex(index)
+        finally:
+            combo.blockSignals(blocked)
+
+    @Slot(int)
+    def filter_style_changed(self, index):
+        style = self.settings_dialog.combo_filter_style.currentText()
+        if style not in ('grey', 'hide'):
+            return
+        self.editor.filter_style = style
+        self.settings.setValue('filter_style', style)
+        self.settings.sync()
+        self.update_frame_list()
+        self.update_tf_list_search(self.widget.search_tf.text())
+
+    def _set_filter_style_choice(self, style):
+        if style not in ('grey', 'hide'):
+            style = 'hide'
+        self.editor.filter_style = style
+        combo = self.settings_dialog.combo_filter_style
+        blocked = combo.blockSignals(True)
+        try:
+            index = combo.findText(style)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+        finally:
+            combo.blockSignals(blocked)
+
+    @Slot()
+    def update_frame_list(self):
         list_widget = self.widget.list_frames
+        search_query = self.widget.searchLine.text().lower()
+        follow_markers = getattr(self.editor, 'interface_markers', None)
+        follow_rows = follow_markers is not None and follow_markers.follow_rows_enabled
+        inserted_names = [] if follow_rows else None
+
         blocked = list_widget.blockSignals(True)
         try:
-            current_item = list_widget.currentItem()
-            current_name = current_item.text(0) if current_item else ""
+            active = self.editor.active_frame
+            active_name = active.name if active else None
 
             list_widget.clear()
 
             items = sorted(self.editor.frames.keys())
             group_list = {}
 
-            for element in items:
-                group = self.editor.frames[element].group
+            for item in items:
+                match_found = search_query in item.lower()
+                if not match_found and self.editor.filter_style != "grey":
+                    continue
+
+                group = self.editor.frames[item].group
                 if group != "":
                     if group not in group_list:
                         frame_group = QTreeWidgetItem(list_widget)
@@ -374,43 +755,37 @@ class FrameEditorGUI(ProjectPlugin, Interface):
                         frame_group.setExpanded(True)
                         frame_group.setFlags(frame_group.flags() & ~Qt.ItemIsSelectable)
                         group_list[group] = frame_group
-
-            for item in items:
-                group = self.editor.frames[item].group
-                if group != "":
                     group_item = group_list[group]
                 else:
                     group_item = list_widget
 
-                match_found = search_query.lower() in item.lower()
-                if match_found or self.editor.filter_style == "grey":
-                    tree_item = QTreeWidgetItem()
-                    tree_item.setText(0, item)
-                    tree_item.setFlags(tree_item.flags() | Qt.ItemIsSelectable)
-                    if self.editor.filter_style == "grey":
-                        if match_found:
-                            tree_item.setForeground(0, QColor(0, 0, 0))
-                        else:
-                            tree_item.setForeground(0, QColor(169, 169, 169))
-                    if self.editor.filter_style == "hide" and group_item is list_widget and not match_found:
-                        continue
-                    if group_item is list_widget:
-                        list_widget.addTopLevelItem(tree_item)
+                tree_item = QTreeWidgetItem()
+                tree_item.setText(0, item)
+                tree_item.setFlags(tree_item.flags() | Qt.ItemIsSelectable)
+                if self.editor.filter_style == "grey":
+                    if match_found:
+                        tree_item.setForeground(0, QColor(0, 0, 0))
                     else:
-                        group_item.addChild(tree_item)
+                        tree_item.setForeground(0, QColor(169, 169, 169))
+
+                if group_item is list_widget:
+                    list_widget.addTopLevelItem(tree_item)
+                else:
+                    group_item.addChild(tree_item)
+                if follow_rows:
+                    inserted_names.append(item)
 
             list_widget.sortItems(0, Qt.AscendingOrder)
 
-            if current_name:
-                found = self._find_selectable_item(list_widget, current_name)
+            if active_name:
+                found = self._find_selectable_item(list_widget, active_name)
                 if found is not None:
                     list_widget.setCurrentItem(found)
         finally:
             list_widget.blockSignals(blocked)
 
-    def update_search_suggestions(self):
-        search_query = self.widget.searchLine.text()
-        self.update_frame_list(search_query)
+        if follow_rows:
+            follow_markers.set_follow_rows(inserted_names)
 
     def update_active_frame(self):
         list_widget = self.widget.list_frames
@@ -425,6 +800,8 @@ class FrameEditorGUI(ProjectPlugin, Interface):
                 found = self._find_selectable_item(list_widget, name)
                 if found is not None:
                     list_widget.setCurrentItem(found)
+                else:
+                    list_widget.setCurrentItem(None)
         finally:
             list_widget.blockSignals(blocked)
 
@@ -432,6 +809,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
             self.update_fields()
         else:
             self.update_absolute_fields()
+            self.update_measurement()
 
     def update_fields(self):
         if getattr(self, '_refreshing', False):
@@ -460,7 +838,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
 
         w.txt_name.setText(f.name)
         w.txt_parent.setText(f.parent)
-        w.txt_group.setText(f.group)
+        self._update_group_choices(f.group)
         self.update_measurement()
 
         ## Relative
@@ -491,7 +869,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         w = self.widget
         if w is None:
             return
-        reference = w.combo_reference_frame.currentText() or "world"
+        reference = self.settings_dialog.combo_reference_frame.currentText() or "world"
         frame = self.editor.active_frame
         txt_abs_pos = (w.txt_abs_x, w.txt_abs_y, w.txt_abs_z)
         txt_abs_rot = (w.txt_abs_a, w.txt_abs_b, w.txt_abs_c)
@@ -555,6 +933,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         if item is None:
             if self.editor.active_frame is not None:
                 self.editor.select_frame(None)
+            self.update_measurement()
             return
 
         name = item.text(0)
@@ -568,12 +947,20 @@ class FrameEditorGUI(ProjectPlugin, Interface):
             self.widget.pinned_box.blockSignals(True)
             try:
                 active = self.editor.active_frame
-                if active is not None and active.pinned_frame is not None:
+                active_pinned_name = (
+                    getattr(active, 'pinned_frame_name', None)
+                    if active is not None else None)
+                if active_pinned_name:
                     if previous is not None and previous.text(0) in self.editor.frames:
-                        if not self.editor.frames[previous.text(0)].pinned_frame:
+                        previous_pinned = (
+                            getattr(self.editor.frames[previous.text(0)],
+                                    'pinned_frame_name', None))
+                        if not previous_pinned:
                             self.last_selected_frame = self.widget.list_tf.currentItem()
                     self.widget.pinned_box.setChecked(True)
-                    self.widget.list_tf.setCurrentItem(active.pinned_frame)
+                    pinned_item = getattr(active, 'pinned_frame', None)
+                    if pinned_item is not None:
+                        self.widget.list_tf.setCurrentItem(pinned_item)
                 else:
                     if self.last_selected_frame:
                         self.widget.list_tf.setCurrentItem(self.last_selected_frame)
@@ -583,15 +970,27 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.update_measurement()
 
     def update_measurement(self, *args):
+        active = self.editor.active_frame
+        pinned_box = self.widget.pinned_box
+        pinned_box.blockSignals(True)
+        try:
+            pinned_box.setChecked(
+                bool(active is not None and active.pinned_frame_name))
+        finally:
+            pinned_box.blockSignals(False)
         source = self.widget.list_tf.currentItem()
-        if not source:
-            self.widget.pinned_box.setEnabled(False)
+        if source is not None:
+            source_name = source.text(0)
+        else:
+            source_name = (
+                active.pinned_frame_name
+                if active is not None else None)
+        pinned_box.setEnabled(
+            active is not None and bool(source_name))
+        if active is None or not source_name:
+            self.update_measurement_na()
             return
-        self.widget.pinned_box.setEnabled(True)
-        source_name = source.text(0)
-        frame = self.editor.active_frame
-        if frame is None:
-            return
+        frame = active
         try:
             position, orientation = FromTransformStamped(
                     frame.tf_buffer.lookup_transform(source_name, frame.name, rospy.Time(0)))
@@ -603,7 +1002,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
             pos_str = [f"{p:.4f}" for p in position]
             rot_str = [f"{r:.4f}" for r in rot]
         except tf2_ros.TransformException:
-            pos_str  = ['N/A', 'N/A', 'N/A']
+            pos_str = ['N/A', 'N/A', 'N/A']
             rot_str = pos_str
 
         self.widget.valx.setText(pos_str[0])
@@ -614,14 +1013,26 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.widget.valb.setText(rot_str[1])
         self.widget.valc.setText(rot_str[2])
 
+    def update_measurement_na(self):
+        for label in (self.widget.valx, self.widget.valy, self.widget.valz,
+                      self.widget.vala, self.widget.valb, self.widget.valc):
+            label.setText('N/A')
+
     def set_pinned(self, state):
         active = self.editor.active_frame
         if active is None:
             return
         if state == Qt.Checked:
-            active.pinned_frame = self.widget.list_tf.currentItem()
+            source = self.widget.list_tf.currentItem()
+            if source is None:
+                active.pinned_frame = None
+                active.pinned_frame_name = None
+            else:
+                active.pinned_frame = source
+                active.pinned_frame_name = source.text(0)
         elif state == Qt.Unchecked:
             active.pinned_frame = None
+            active.pinned_frame_name = None
 
     ## BUTTONS ##
     ##
@@ -700,14 +1111,29 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.editor.command(Command_RenameElement(self.editor, self.editor.frames[source_name], new_name))
         self.signal_update_tf.emit(True, True)
 
-    @Slot()
-    def group_valueChanged(self):
+    def _update_group_choices(self, current):
+        combo = self.widget.combo_group
+        groups = sorted({
+            str(frame.group)
+            for frame in self.editor.frames.values()
+            if frame.group
+        })
+        blocked = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("")
+            combo.addItems(groups)
+            combo.setEditText(current)
+        finally:
+            combo.blockSignals(blocked)
+
+    def group_valueChanged(self, *args):
         if getattr(self, '_refreshing', False):
             return
         frame = self.editor.active_frame
         if frame is None:
             return
-        value = self.widget.txt_group.text()
+        value = self.widget.combo_group.currentText()
         if frame.group != value:
             self.editor.command(Command_SetGroup(self.editor, frame, value))
 
@@ -832,7 +1258,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         frame = self.editor.active_frame
         if frame is None:
             return None
-        reference = self.widget.combo_reference_frame.currentText() or "world"
+        reference = self.settings_dialog.combo_reference_frame.currentText() or "world"
         try:
             return frame, self._get_parent_reference_transform(frame, reference)
         except tf2_ros.TransformException:

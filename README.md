@@ -13,6 +13,10 @@ frame editor rqt-plugin
 
 * Most features are **also available via ros services**, if you want to use the functions but not the interface.
 
+* Search filters stay active while you edit frames. Use **Settings** (gear icon) to dim or hide non-matching rows and choose colors for editable and external TF frames.
+
+* An optional RViz view shows axes, shapes, and names for frames visible in the editor. It works alongside the existing interactive marker.
+
 ![The rqt plugin frame_editor](/frame_editor/etc/img/rqt_frame_editor.png "The rqt plugin frame_editor")
 
 * Feature: Moving frames
@@ -33,9 +37,11 @@ frame editor rqt-plugin
 
 
 ### Additional features: 
-* Group frames: You can group frames by adding a "group" entry in the yaml file. Frames with the same "group" entry will grouped.
+* Group frames: You can group frames by adding a "group" entry in the yaml file or by typing a name in the **Group** field; the field also lists existing groups. Frames with the same "group" entry are grouped.
 * Pin frames: An active frame will be pinned by clicking the pin box. That means the selected source_frame will be automatically reselected when the target_frame is selected.
-* 
+* Search and external frames: The left **Search** stays active when frames are renamed, move between groups, or are updated by ROS services, and when you undo or redo edits. The right TF tree lists external (non-editable) TF frames and has its own search and **Refresh** button. **Settings** saves the filter style (`grey` dims non-matching rows; `hide` hides them), the **Absolute Pose** reference frame, and the colors for editable and external TF frames.
+* Measurement tool: Shows the active frame's position and orientation relative to the selected or pinned source frame. It updates as frames move and shows `N/A` when the measurement is unavailable.
+
 ### Installation:
 #### Clone this repository into your catkin workspace.
 
@@ -76,6 +82,34 @@ rqt
 ``` 
 roslaunch frame_editor frame_editor.launch
 ```
+
+#### Optional: RViz view that follows the frame list
+
+The `rviz_follow_rows` option makes RViz show axes, shapes, and names for frames visible in the editor, optionally including frames visible in the right TF tree. Filtering changes what RViz draws without changing `/tf` or `/tf_static`, so RViz can still use a hidden parent's transform to draw a visible child. The selected frame's interactive marker stays available even if its row is hidden.
+
+![Frame search filters RViz axes and shapes](/frame_editor/etc/img/rviz_follow_rows.gif "Frame search filters RViz axes and shapes")
+
+Start the editor and the follow-rows RViz preset together:
+
+``` 
+roslaunch frame_editor frame_editor.launch rviz_follow_rows:=true filter_style:=hide
+``` 
+
+Use `filter_style:=hide` to leave non-matching frames out of the overlay. With `filter_style:=grey`, non-matching rows stay visible but dimmed in the editor, so the search does not remove their frames from the overlay. Add `demo_external_frames:=false` to skip the sample external TF frames. If you have already chosen a filter style in Settings, that saved value is used instead of the launch argument.
+
+The launch file sets `/frame_editor/rviz_follow_rows` and starts RViz with `frame_editor/etc/frame_editor_follow_rows.rviz`. This preset replaces the stock **TF** and shape displays with a **MarkerArray** display on `/frame_editor_visible_markers` and keeps **InteractiveMarkers** on `/frame_editor_interactive/update`.
+
+To configure RViz yourself:
+1. Start the Frame Editor with its `rviz_follow_rows` private parameter set to `true` (the launch command above does this).
+2. Add a **MarkerArray** display for `/frame_editor_visible_markers` with queue size `1000`.
+3. Disable the stock **TF** display and the `/frame_editor_marker` shape display to avoid duplicate visuals. Keep **InteractiveMarkers** on `/frame_editor_interactive/update`.
+4. In the editor, open **Settings** (gear icon) → **RViz overlay** to toggle axes, shapes, names, and external TF frames, or to adjust axis scale and overlay alpha. Use the same dialog to set frame colors and filter style.
+
+![RViz overlay settings](/frame_editor/etc/img/rviz_overlay_settings.gif "RViz overlay settings")
+
+If the TF tree contains many frames, turn off **Include external TF frames** or use the right TF tree's search with `filter_style:=hide` to draw fewer frames. The overlay republishes the visible set every two seconds. RViz follows frame motion through TF, so moving or dragging a frame does not itself trigger a full republish.
+
+Without the option, `roslaunch frame_editor frame_editor.launch` starts the stock RViz view (`frame_editor.rviz`) with **TF**, shapes on `/frame_editor_marker`, and the interactive marker.
 
 #### A headless version is available through this launch file:
 
