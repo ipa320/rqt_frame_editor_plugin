@@ -6,8 +6,7 @@ import math
 import rospy
 import rospkg
 import tf
-
-from qt_gui_py_common.worker_thread import WorkerThread
+import tf2_ros
 
 from python_qt_binding import loadUi, QtCore, QtWidgets
 from python_qt_binding.QtWidgets import QWidget, QTreeWidgetItem, QTreeWidget, QProgressBar
@@ -25,18 +24,19 @@ from frame_editor.interface import Interface
 ## Views
 from frame_editor.interface_gui import FrameEditor_StyleWidget
 
+
 class LoadingTreeWidgetItem(QTreeWidgetItem):
     def __init__(self, parent, load_time=0.5):
         super().__init__(parent)
         self.parent = parent
-        
+
         # Create a QProgressBar to simulate loading
         self.progress_bar = QProgressBar()
         self.load_increments = load_time / (100/1000)
         self.progress_bar.setRange(0, self.load_increments)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)  # Hide the text inside the progress bar
-        
+
         # Set the progress bar widget to the tree item
         self.parent.setItemWidget(self, 0, self.progress_bar)
 
@@ -48,12 +48,13 @@ class LoadingTreeWidgetItem(QTreeWidgetItem):
     def update_progress(self):
         """Update progress bar value to simulate loading."""
         current_value = self.progress_bar.value()
-        
+
         if current_value < self.progress_bar.maximum():
             self.progress_bar.setValue(current_value + 1)
         else:
             self.timer.stop()  # Stop the timer when loading completes
             self.progress_bar.setValue(0)  # Reset the progress bar or hide it
+
 
 class FrameEditorGUI(ProjectPlugin, Interface):
 
@@ -69,16 +70,14 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.file_type = "YAML files(*.yaml)"
 
         self.editor.parse_args(context.argv())
+        self.editor.init_views()
 
         # Update filename display
         self.update_current_filename()
 
-
-        ## Update thread ##
-        ##
-        self._update_thread.start()
         self.update_all(3)
-
+        self._absolute_timer.start()
+        self.update_absolute_fields()
 
     def create_editor(self, context):
         editor = FrameEditor(context)
@@ -89,12 +88,10 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.signal_update_tf.connect(self.update_frame_buffer)
         self.signal_load_animation.connect(self.set_tf_loading_animation)
 
-        self._update_thread = WorkerThread(self._update_thread_run, self._update_finished)
-
-        self.old_selected = ""
+        self._refreshing = False
+        self._reference_status_override = None
 
         return editor
-
 
     def create_main_widget(self):
 
@@ -107,7 +104,6 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         widget.setWindowTitle("frame editor")
 
         ## Views
-        self.editor.init_views()
         self.interface_style = FrameEditor_StyleWidget(self.editor)
 
         widget.style_frame.layout().addWidget(self.interface_style.get_widget())
@@ -122,8 +118,8 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         widget.list_tf.currentItemChanged.connect(self.update_measurement)
         widget.pinned_box.stateChanged.connect(self.set_pinned)
 
-        widget.btn_refresh.clicked.connect(lambda: self.signal_update_tf.emit(True, True))
-        
+        widget.btn_refresh.clicked.connect(self.refresh_tf_list)
+
         widget.btn_set_parent_rel.clicked.connect(self.btn_set_parent_rel_clicked)
         widget.btn_set_parent_abs.clicked.connect(self.btn_set_parent_abs_clicked)
         widget.btn_set_pose.clicked.connect(self.btn_set_pose_clicked)
@@ -135,9 +131,9 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         widget.btn_set_a.clicked.connect(self.btn_set_a_clicked)
         widget.btn_set_b.clicked.connect(self.btn_set_b_clicked)
         widget.btn_set_c.clicked.connect(self.btn_set_c_clicked)
-        
-        widget.searchLine.textChanged.connect(self.update_search_suggestions)   
-        widget.search_tf.textChanged.connect(self.update_tf_list)   
+
+        widget.searchLine.textChanged.connect(self.update_search_suggestions)
+        widget.search_tf.textChanged.connect(self.update_tf_list)
 
         widget.btn_reset_position_rel.clicked.connect(self.btn_reset_position_rel_clicked)
         widget.btn_reset_position_abs.clicked.connect(self.btn_reset_position_abs_clicked)
@@ -157,271 +153,305 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         widget.btn_rad.toggled.connect(self.update_fields)
 
         widget.combo_style.currentIndexChanged.connect(self.frame_style_changed)
+        widget.combo_reference_frame.currentIndexChanged.connect(self.reference_frame_changed)
+
+        self.editor.topology_warning_changed.connect(self.update_topology_warning)
+
+        self._absolute_timer = QtCore.QTimer(widget)
+        self._absolute_timer.setInterval(200)
+        self._absolute_timer.timeout.connect(self.update_absolute_fields)
 
         self.last_selected_frame = None
         widget.pinned_box.setEnabled(False)
 
         return widget
 
-
-    def _update_thread_run(self):
-        self.editor.run()
-
-    @Slot()
-    def _update_finished(self):
-        rospy.loginfo("> Shutting down")
-
+    @Slot(str)
+    def update_topology_warning(self, message):
+        self.widget.lab_tf_warning.setText(message)
 
     def update(self, editor, level, elements):
         self.signal_update.emit(level)
 
-
     @Slot(int)
     def update_all(self, level):
-        if level & 0:
-            self.update_current_filename()
-
-        ## Update list widgets
-        if level & 1:
-            self.update_frame_list()
-            self.update_tf_list()
-
-        ## Update the currently selected frame
-        if level & 2:
-            self.update_active_frame()
-
-        ## Update only text fields, spin boxes,...
-        if level & 4:
-            self.update_fields()
-
-    def update_tf_list_search(self, search_query=""):
-        """
-        Updates the tree with items that match the search query and groups them
-        under two collapsible categories.
-        """
-        # Clear the existing items in the tree
-        self.widget.list_tf.clear()
-        
-        # Create root items for grouping
-        frame_group = QTreeWidgetItem(self.widget.list_tf)
-        frame_group.setText(0, "Frames") 
-        frame_group.setExpanded(True)  
-        
-        other_group = QTreeWidgetItem(self.widget.list_tf)
-        other_group.setText(0, "Others") 
-        other_group.setExpanded(True)  
-        
-        items = sorted(self.editor.all_frame_ids(include_temp=False))
-        # Loop through the frames and add them to the appropriate group
-        for item in items:
-            tree_item = QTreeWidgetItem()  # Create a new tree item
-            tree_item.setText(0, item)  # Set the text for the item (first column)
-            
-            # Check if the item is part of self.editor.frames.keys()
-            if item in self.editor.frames.keys():
-                group = frame_group  # Add to the 'Frames' group
-            else:
-                group = other_group  # Add to the 'Others' group
-            
-            # Apply grey styling based on the search query and filter style
-            if search_query.lower() in item.lower() or self.editor.filter_style == "grey":
-                if self.editor.filter_style == "grey":
-                    if search_query.lower() in item.lower():
-                        tree_item.setForeground(0, Qt.black)  # Set normal color for matching items
-                    else:
-                        tree_item.setForeground(0, QColor(169, 169, 169))  # Grey out non-matching items
-                group.addChild(tree_item)  # Add the item to the corresponding group
-
-        # Sort the items after adding them
-        self.widget.list_tf.sortItems(0, Qt.AscendingOrder)
-
-    def set_tf_loading_animation(self):
-        # Clear the existing items in the tree
-        self.widget.list_tf.clear()
-
-        # Add the loading animation item to the root
-        LoadingTreeWidgetItem(self.widget.list_tf, load_time=self.get_sleep_time()*0.99)  # This creates the loading item with a progress bar
-
-        self.widget.list_tf.expandAll()
-        
-    @Slot()
-    def update_tf_list(self):
-        """
-        Updates the displayed tree items based on the search query entered in searchLine.
-        """
-        search_query = self.widget.search_tf.text()
-        self.update_tf_list_search(search_query)
-        
-    
-    
-    #############################
-    # ## SEARCH FUNCTIONALITY
-    def update_frame_list(self, search_query=""):
-        """
-        Updates the tree with items that match the search query.
-        Group frames based on their `group` attribute, with collapsible groups.
-        Non-group frames are added without grouping or collapsibility.
-        If filter_style is 'hide', top-level items are hidden only if they do not match the search query.
-        """
-        # Clear the existing items in the tree
-        self.widget.list_frames.clear()
-
-        # Get the frame names (or keys) from self.editor.frames
-        items = sorted(self.editor.frames.keys())  # Sorting the items
-        
-        # Dictionary to hold the group items, to ensure only one root per group
-        group_list = {}
-
-        # Loop through the frames to create group root items
-        for element in items:
-            group = self.editor.frames[element].group
-            if group != "":  # If the frame has a group
-                if group not in group_list:  # Only create the group root item once
-                    frame_group = QTreeWidgetItem(self.widget.list_frames)
-                    frame_group.setText(0, group)  # Set the group name
-                    frame_group.setExpanded(True)  # Make the group expanded by default
-                    frame_group.setFlags(frame_group.flags() & ~Qt.ItemIsSelectable)
-                    group_list[group] = frame_group
-
-        # Loop through the frames and add them to the appropriate group or main list
-        for item in items:
-            tree_item = QTreeWidgetItem() 
-            tree_item.setText(0, item)
-            tree_item.setFlags(tree_item.flags() | Qt.ItemIsSelectable)
-
-            # Check if the frame has a group
-            group = self.editor.frames[item].group
-            if group != "":  # If the frame belongs to a group
-                # Add the frame as a child item of the respective group
-                group_item = group_list[group]
-            else:  # If it doesn't belong to any group
-                # Just add the frame as a root item without grouping
-                group_item = self.widget.list_frames
-
-            
-            # Apply grey styling based on the search query and filter style
-            match_found = search_query.lower() in item.lower()  # Check if the item matches the search query
-            
-
-            if match_found or self.editor.filter_style == "grey":
-                if self.editor.filter_style == "grey":
-                    if match_found:
-                        tree_item.setForeground(0, Qt.black)  # Set normal color for matching items
-                    else:
-                        tree_item.setForeground(0, QColor(169, 169, 169))  # Grey out non-matching items
-
-                # If filter_style is 'hide', skip adding top-level items that don't match the search query
-                if self.editor.filter_style == "hide" and group_item == self.widget.list_frames and not match_found:
-                    continue  # Skip adding the top-level item if it doesn't match the search query
-
-                # Add the tree item to the appropriate group or directly to the list
-                if isinstance(group_item, QTreeWidgetItem):  # Ensure group_item is a QTreeWidgetItem
-                    group_item.addChild(tree_item)  # Add to group
-                else:
-                    self.widget.list_frames.addTopLevelItem(tree_item)  # Add to main list directly
-
-        # Sort the items after adding them
-        self.widget.list_frames.sortItems(0, Qt.AscendingOrder)
-
-
-      
-    def update_search_suggestions(self):
-        """
-        Updates the displayed tree items based on the search query entered in searchLine.
-        """
-        search_query = self.widget.searchLine.text()
-        self.update_frame_list(search_query)
-    #############################
-
-    def update_active_frame(self):
-        if not self.editor.active_frame:
-            self.old_selected = ""
-            self.widget.list_frames.setCurrentItem(None)
-            self.widget.box_edit.setEnabled(False)
-            return  # Deselect and quit
-
-        self.widget.box_edit.setEnabled(True)
-
-        name = self.editor.active_frame.name
-        if name == self.old_selected:
-            return  # No change
-
-        # Search for the item by name in both top-level and child items
-        found_item = None
-
-        # First, search in top-level items
-        top_level_items = self.widget.list_frames.findItems(name, Qt.MatchExactly)
-        
-        # If not found at the top level, search lower
-        if not top_level_items:
-            for i in range(self.widget.list_frames.topLevelItemCount()):
-                top_item = self.widget.list_frames.topLevelItem(i)
-                found_item = self.find_item_in_children(top_item, name)
-                if found_item:
-                    break
-        else:
-            found_item = top_level_items[0]
-
-        if found_item:
-            # Set the found item as the current item
-            self.widget.list_frames.setCurrentItem(found_item)
-            self.update_fields()
-
-        self.old_selected = name
-
-    def set_pinned(self, state):
-        if state == Qt.Checked:
-            self.editor.active_frame.pinned_frame = self.widget.list_tf.currentItem()
-        elif state == Qt.Unchecked:
-            self.editor.active_frame.pinned_frame = None
-
-    def update_measurement(self):
-
-        source = self.widget.list_tf.currentItem()
-        if not source:
-            self.widget.pinned_box.setEnabled(False)
-            return # none selected
-        self.widget.pinned_box.setEnabled(True)
-        source_name = source.text(0)
-        frame = self.editor.active_frame
+        self._refreshing = True
         try:
-            position, orientation = FromTransformStamped(
-                    frame.tf_buffer.lookup_transform(source_name, frame.name, rospy.Time(0)))
-            
-            rot = tf.transformations.euler_from_quaternion(orientation)
-            if self.widget.btn_deg.isChecked():
-                rot = (180.0*rot[0]/math.pi, 180.0*rot[1]/math.pi, 180.0*rot[2]/math.pi)
+            ## Update list widgets
+            if level & 1:
+                self.update_frame_list()
+                self.update_tf_list()
 
-            pos_str = [f"{p:.4f}" for p in position]
-            rot_str = [f"{r:.4f}" for r in rot]
-        except (tf2_ros.ConnectivityException, tf2_ros.LookupException):
-            pos_str  = ['N/A', 'N/A', 'N/A']
-            rot_str = pos_str
+            ## Update the currently selected frame
+            if level & 2:
+                self.update_active_frame()
 
-        self.widget.valx.setText(pos_str[0])
-        self.widget.valy.setText(pos_str[1])
-        self.widget.valz.setText(pos_str[2])
-        
-        self.widget.vala.setText(rot_str[0])
-        self.widget.valb.setText(rot_str[1])
-        self.widget.valc.setText(rot_str[2])
+            ## Update only text fields, spin boxes,...
+            if level & 4:
+                self.update_fields()
+        finally:
+            self._refreshing = False
 
+    def refresh_tf_list(self):
+        self.update_tf_list()
+
+    @Slot()
+    def set_tf_loading_animation(self):
+        self.widget.list_tf.clear()
+        LoadingTreeWidgetItem(self.widget.list_tf, load_time=self.get_sleep_time()*0.99)
+        self.widget.list_tf.expandAll()
+
+    @Slot(bool, bool)
+    def update_frame_buffer(self, animation=False, reset_buffer=True):
+        if animation:
+            self.signal_load_animation.emit()
+        timer = getattr(self, 'timer_update_list', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self.update_tf_list)
+            self.timer_update_list = timer
+        timer.start(self.get_sleep_time() * 1000)
+
+    def get_sleep_time(self):
+        return max(5.0 / self.editor.hz, 0.1)
+
+    ## Frame and TF trees ##
+    def _find_selectable_item(self, tree, name):
+        def search(item):
+            for index in range(item.childCount()):
+                child = item.child(index)
+                if child.text(0) == name and (child.flags() & Qt.ItemIsSelectable):
+                    return child
+                found = search(child)
+                if found is not None:
+                    return found
+            return None
+
+        for index in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(index)
+            if item.text(0) == name and (item.flags() & Qt.ItemIsSelectable):
+                return item
+            found = search(item)
+            if found is not None:
+                return found
+        return None
 
     def find_item_in_children(self, parent_item, name):
-        """
-        Recursively search for the item in the children of a given parent item.
-        """
-        # Loop through all child items of the parent item
         for i in range(parent_item.childCount()):
             child_item = parent_item.child(i)
             if child_item.text(0) == name:
-                return child_item  # Return the item if it matches
+                return child_item
+            found = self.find_item_in_children(child_item, name)
+            if found is not None:
+                return found
+        return None
 
-        return None  # Return None if no match is found in this branch
+    def update_tf_list_search(self, search_query=""):
+        list_widget = self.widget.list_tf
+        blocked = list_widget.blockSignals(True)
+        try:
+            current_item = list_widget.currentItem()
+            current_name = current_item.text(0) if current_item else ""
+            last_selected_name = None
+            last_selected = getattr(self, 'last_selected_frame', None)
+            if last_selected is not None:
+                try:
+                    last_selected_name = last_selected.text(0)
+                except RuntimeError:
+                    self.last_selected_frame = None
+            pinned_names = {}
+            for frame_name, frame in self.editor.frames.items():
+                pinned_item = getattr(frame, 'pinned_frame', None)
+                if pinned_item is not None:
+                    try:
+                        pinned_names[frame_name] = pinned_item.text(0)
+                    except RuntimeError:
+                        frame.pinned_frame = None
+
+            list_widget.clear()
+
+            frame_group = QTreeWidgetItem(list_widget)
+            frame_group.setText(0, "Frames")
+            frame_group.setExpanded(True)
+
+            other_group = QTreeWidgetItem(list_widget)
+            other_group.setText(0, "Others")
+            other_group.setExpanded(True)
+
+            items = sorted(self.editor.all_frame_ids(include_temp=False))
+            for item in items:
+                tree_item = QTreeWidgetItem()
+                tree_item.setText(0, item)
+                if item in self.editor.frames.keys():
+                    group = frame_group
+                else:
+                    group = other_group
+
+                if search_query.lower() in item.lower() or self.editor.filter_style == "grey":
+                    if self.editor.filter_style == "grey":
+                        if search_query.lower() in item.lower():
+                            tree_item.setForeground(0, QColor(0, 0, 0))
+                        else:
+                            tree_item.setForeground(0, QColor(169, 169, 169))
+                    group.addChild(tree_item)
+
+            list_widget.sortItems(0, Qt.AscendingOrder)
+            if current_name:
+                found = self.find_item_in_children(list_widget.invisibleRootItem(), current_name)
+                if found is not None:
+                    list_widget.setCurrentItem(found)
+            if last_selected_name:
+                found = self.find_item_in_children(
+                    list_widget.invisibleRootItem(), last_selected_name)
+                if found is not None:
+                    self.last_selected_frame = found
+            for frame_name, pinned_name in pinned_names.items():
+                frame = self.editor.frames.get(frame_name)
+                if frame is not None:
+                    frame.pinned_frame = self.find_item_in_children(
+                        list_widget.invisibleRootItem(), pinned_name)
+        finally:
+            list_widget.blockSignals(blocked)
 
     @Slot()
-    def update_fields(self):
+    def update_tf_list(self, *args):
+        search_query = self.widget.search_tf.text()
+        self.update_tf_list_search(search_query)
+        self.update_reference_frame_list()
 
+    def update_reference_frame_list(self):
+        combo = self.widget.combo_reference_frame
+        current = combo.currentText() or "world"
+        names = set(self.known_frame_names(include_temp=False))
+        names.add("world")
+        names.add(current)
+        items = ["world"] + sorted(name for name in names if name != "world")
+        blocked = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItems(items)
+            index = combo.findText(current)
+            if index < 0:
+                combo.addItem(current)
+                index = combo.findText(current)
+            combo.setCurrentIndex(index)
+        finally:
+            combo.blockSignals(blocked)
+
+    def known_frame_names(self, include_temp=False):
+        names = {"world"}
+        for name in self.editor.frames.keys():
+            if include_temp or not self.editor.frame_is_temporary(name):
+                names.add(name)
+        for name in self.editor.all_frame_ids(include_temp=include_temp):
+            names.add(name)
+        return sorted(names)
+
+    @Slot(int)
+    def reference_frame_changed(self, index):
+        self._reference_status_override = None
+        self.update_absolute_fields()
+
+    def update_frame_list(self, search_query=""):
+        list_widget = self.widget.list_frames
+        blocked = list_widget.blockSignals(True)
+        try:
+            current_item = list_widget.currentItem()
+            current_name = current_item.text(0) if current_item else ""
+
+            list_widget.clear()
+
+            items = sorted(self.editor.frames.keys())
+            group_list = {}
+
+            for element in items:
+                group = self.editor.frames[element].group
+                if group != "":
+                    if group not in group_list:
+                        frame_group = QTreeWidgetItem(list_widget)
+                        frame_group.setText(0, group)
+                        frame_group.setExpanded(True)
+                        frame_group.setFlags(frame_group.flags() & ~Qt.ItemIsSelectable)
+                        group_list[group] = frame_group
+
+            for item in items:
+                group = self.editor.frames[item].group
+                if group != "":
+                    group_item = group_list[group]
+                else:
+                    group_item = list_widget
+
+                match_found = search_query.lower() in item.lower()
+                if match_found or self.editor.filter_style == "grey":
+                    tree_item = QTreeWidgetItem()
+                    tree_item.setText(0, item)
+                    tree_item.setFlags(tree_item.flags() | Qt.ItemIsSelectable)
+                    if self.editor.filter_style == "grey":
+                        if match_found:
+                            tree_item.setForeground(0, QColor(0, 0, 0))
+                        else:
+                            tree_item.setForeground(0, QColor(169, 169, 169))
+                    if self.editor.filter_style == "hide" and group_item is list_widget and not match_found:
+                        continue
+                    if group_item is list_widget:
+                        list_widget.addTopLevelItem(tree_item)
+                    else:
+                        group_item.addChild(tree_item)
+
+            list_widget.sortItems(0, Qt.AscendingOrder)
+
+            if current_name:
+                found = self._find_selectable_item(list_widget, current_name)
+                if found is not None:
+                    list_widget.setCurrentItem(found)
+        finally:
+            list_widget.blockSignals(blocked)
+
+    def update_search_suggestions(self):
+        search_query = self.widget.searchLine.text()
+        self.update_frame_list(search_query)
+
+    def update_active_frame(self):
+        list_widget = self.widget.list_frames
+        blocked = list_widget.blockSignals(True)
+        try:
+            if not self.editor.active_frame:
+                list_widget.setCurrentItem(None)
+                self.widget.box_edit.setEnabled(False)
+            else:
+                self.widget.box_edit.setEnabled(True)
+                name = self.editor.active_frame.name
+                found = self._find_selectable_item(list_widget, name)
+                if found is not None:
+                    list_widget.setCurrentItem(found)
+        finally:
+            list_widget.blockSignals(blocked)
+
+        if self.editor.active_frame:
+            self.update_fields()
+        else:
+            self.update_absolute_fields()
+
+    def update_fields(self):
+        if getattr(self, '_refreshing', False):
+            # Allow update_fields to be called directly from update_all, but
+            # guard re-entry from programmatic widget changes.
+            if not getattr(self, '_in_update_fields', False):
+                pass
+            else:
+                return
+        previous_refreshing = getattr(self, '_refreshing', False)
+        previous_in_update = getattr(self, '_in_update_fields', False)
+        self._refreshing = True
+        self._in_update_fields = True
+        try:
+            self._update_fields_contents()
+        finally:
+            self._in_update_fields = previous_in_update
+            self._refreshing = previous_refreshing
+
+    def _update_fields_contents(self):
         f = self.editor.active_frame
         if not f:
             return
@@ -446,101 +476,185 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         w.txt_b.setValue(rot[1])
         w.txt_c.setValue(rot[2])
 
+        ## Style
+        combo_style = self.widget.combo_style
+        blocked = combo_style.blockSignals(True)
+        try:
+            combo_style.setCurrentIndex(combo_style.findText(f.style))
+        finally:
+            combo_style.blockSignals(blocked)
+
+        self.update_absolute_fields()
+
+    @Slot()
+    def update_absolute_fields(self):
+        w = self.widget
+        if w is None:
+            return
+        reference = w.combo_reference_frame.currentText() or "world"
+        frame = self.editor.active_frame
         txt_abs_pos = (w.txt_abs_x, w.txt_abs_y, w.txt_abs_z)
         txt_abs_rot = (w.txt_abs_a, w.txt_abs_b, w.txt_abs_c)
+        txt_abs_all = txt_abs_pos + txt_abs_rot
 
-        ## Absolute
+        if frame is None:
+            self._reference_status_override = None
+            for txt in txt_abs_all:
+                txt.setEnabled(False)
+            w.btn_reset_position_abs.setEnabled(False)
+            w.btn_reset_orientation_abs.setEnabled(False)
+            w.lab_reference_status.setText("")
+            return
+
+        key = (id(frame), frame.parent, reference)
         try:
             position, orientation = FromTransformStamped(
-                f.tf_buffer.lookup_transform('world', f.name, rospy.Time(0)))
+                frame.tf_buffer.lookup_transform(reference, frame.name, rospy.Time(0)))
+        except tf2_ros.TransformException:
+            for txt in txt_abs_all:
+                txt.setEnabled(False)
+            override = self._reference_status_override
+            if override is not None and override[:3] == key:
+                w.lab_reference_status.setText(override[3])
+            else:
+                w.lab_reference_status.setText(
+                    "No transform from '{}' to '{}'".format(frame.name, reference))
+        else:
+            self._reference_status_override = None
             for txt, p in zip(txt_abs_pos, position):
                 txt.setEnabled(True)
                 txt.setValue(p)
             rot = tf.transformations.euler_from_quaternion(orientation)
-            if self.widget.btn_deg.isChecked():
-                rot = map(math.degrees, rot)
+            if w.btn_deg.isChecked():
+                rot = tuple(math.degrees(r) for r in rot)
             for txt, r in zip(txt_abs_rot, rot):
                 txt.setEnabled(True)
                 txt.setValue(r)
-        except:
-            for txt in txt_abs_rot + txt_abs_pos:
-                txt.setEnabled(False)
+            w.lab_reference_status.setText("")
 
-        ## Style
-        self.widget.combo_style.setCurrentIndex(self.widget.combo_style.findText(f.style))
+        try:
+            self._get_parent_reference_transform(frame, reference)
+        except tf2_ros.TransformException:
+            reset_ok = False
+        else:
+            reset_ok = True
+        w.btn_reset_position_abs.setEnabled(reset_ok)
+        w.btn_reset_orientation_abs.setEnabled(reset_ok)
 
+    def _get_parent_reference_transform(self, frame, reference):
+        if frame.parent == reference:
+            return (0, 0, 0), (0, 0, 0, 1)
+        return FromTransformStamped(
+            frame.tf_buffer.lookup_transform(
+                frame.parent, reference, rospy.Time(0)))
 
     @Slot(QTreeWidgetItem, QTreeWidgetItem)
     def selected_frame_changed(self, item, previous):
-        # 'item' is the currently selected item (QTreeWidgetItem)
+        if getattr(self, '_refreshing', False):
+            return
         if item is None:
+            if self.editor.active_frame is not None:
+                self.editor.select_frame(None)
             return
 
-        name = item.text(0)  # Get the text of the selected item
-        
-        if name not in self.editor.frames: 
+        name = item.text(0)
+        if name not in self.editor.frames:
             return
-        
         if name == "":
             return
 
-        # Perform the selection logic as before
         if not self.editor.active_frame or (self.editor.active_frame.name != name):
-            self.editor.command(Command_SelectElement(self.editor, self.editor.frames[name]))
+            self.editor.select_frame(name)
             self.widget.pinned_box.blockSignals(True)
-            if self.editor.active_frame.pinned_frame is not None:
-                # if previously you selected a non-pinned-frame, save it for reset purposes
-                if not self.editor.frames[previous.text(0)].pinned_frame:
-                    self.last_selected_frame = self.widget.list_tf.currentItem()
-                self.widget.pinned_box.setChecked(True)
-                self.widget.list_tf.setCurrentItem(self.editor.active_frame.pinned_frame)
-            else:
-                if self.last_selected_frame:
-                    self.widget.list_tf.setCurrentItem(self.last_selected_frame)
-                self.widget.pinned_box.setChecked(False)
-            self.widget.pinned_box.blockSignals(False)
+            try:
+                active = self.editor.active_frame
+                if active is not None and active.pinned_frame is not None:
+                    if previous is not None and previous.text(0) in self.editor.frames:
+                        if not self.editor.frames[previous.text(0)].pinned_frame:
+                            self.last_selected_frame = self.widget.list_tf.currentItem()
+                    self.widget.pinned_box.setChecked(True)
+                    self.widget.list_tf.setCurrentItem(active.pinned_frame)
+                else:
+                    if self.last_selected_frame:
+                        self.widget.list_tf.setCurrentItem(self.last_selected_frame)
+                    self.widget.pinned_box.setChecked(False)
+            finally:
+                self.widget.pinned_box.blockSignals(False)
         self.update_measurement()
-       
 
+    def update_measurement(self, *args):
+        source = self.widget.list_tf.currentItem()
+        if not source:
+            self.widget.pinned_box.setEnabled(False)
+            return
+        self.widget.pinned_box.setEnabled(True)
+        source_name = source.text(0)
+        frame = self.editor.active_frame
+        if frame is None:
+            return
+        try:
+            position, orientation = FromTransformStamped(
+                    frame.tf_buffer.lookup_transform(source_name, frame.name, rospy.Time(0)))
+
+            rot = tf.transformations.euler_from_quaternion(orientation)
+            if self.widget.btn_deg.isChecked():
+                rot = (180.0*rot[0]/math.pi, 180.0*rot[1]/math.pi, 180.0*rot[2]/math.pi)
+
+            pos_str = [f"{p:.4f}" for p in position]
+            rot_str = [f"{r:.4f}" for r in rot]
+        except tf2_ros.TransformException:
+            pos_str  = ['N/A', 'N/A', 'N/A']
+            rot_str = pos_str
+
+        self.widget.valx.setText(pos_str[0])
+        self.widget.valy.setText(pos_str[1])
+        self.widget.valz.setText(pos_str[2])
+
+        self.widget.vala.setText(rot_str[0])
+        self.widget.valb.setText(rot_str[1])
+        self.widget.valc.setText(rot_str[2])
+
+    def set_pinned(self, state):
+        active = self.editor.active_frame
+        if active is None:
+            return
+        if state == Qt.Checked:
+            active.pinned_frame = self.widget.list_tf.currentItem()
+        elif state == Qt.Unchecked:
+            active.pinned_frame = None
 
     ## BUTTONS ##
     ##
     def write_file(self, file_name):
         return self.editor.save_file(file_name)
 
-
-    @Slot()
-    def clear_all(self):
-        self.editor.command(Command_ClearAll(self.editor))
-
     def get_valid_frame_name(self, window_title, default_name="my_frame"):
-
         existing_tf_frames = set(self.editor.all_frame_ids())
         existing_editor_frames = set(self.editor.all_editor_frame_ids())
 
-        name, ok = QtWidgets.QInputDialog.getText(self.widget, window_title, "Name:", QtWidgets.QLineEdit.Normal, default_name);
-
-        # allow recreating if frame was published by frameditor node originally
-        while ok and name in existing_editor_frames or (name in existing_tf_frames and not Frame.was_published_by_frameeditor(name)):
-            name, ok = QtWidgets.QInputDialog.getText(self.widget, window_title, "Name (must be unique):", QtWidgets.QLineEdit.Normal, default_name)
+        name, ok = QtWidgets.QInputDialog.getText(
+            self.widget, window_title, "Name:", QtWidgets.QLineEdit.Normal, default_name)
         if not ok:
+            return None
+        if name == "":
+            rospy.logwarn("Frame name must not be empty")
+            return None
+        if name in existing_editor_frames or (name in existing_tf_frames and not Frame.was_published_by_frameeditor(name)):
+            rospy.logwarn("Frame name already exists: {}".format(name))
             return None
         return name
 
-        
     @Slot(bool)
     def btn_add_clicked(self, checked):
-        
         name = self.get_valid_frame_name("Add New Frame")
         if not name:
             return
 
-        available_parents = self.editor.all_frame_ids(include_temp=False)
+        available_parents = self.known_frame_names(include_temp=False)
         if not available_parents:
             available_parents = ["world"]
 
         parent, ok = QtWidgets.QInputDialog.getItem(self.widget, "Add New Frame", "Parent Name:", sorted(available_parents))
-
         if not ok or parent == "":
             return
 
@@ -553,67 +667,88 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         if not item:
             return
         source_name = item.text(0)
-        parent_name = self.editor.frames[source_name].parent
+        source = self.editor.frames.get(source_name)
+        if source is None:
+            return
+        parent_name = source.parent
 
         name = self.get_valid_frame_name("Duplicate Frame", default_name=source_name)
         if not name:
             return
+        if self.editor.frames.get(source_name) is not source:
+            return
 
-        self.editor.command(Command_CopyElement(self.editor, name, source_name, parent_name))
+        self.editor.command(Command_AddElement(
+            self.editor,
+            source.clone(name, source.position, source.orientation, parent_name)))
         self.signal_update_tf.emit(False, False)
-        
+
     @Slot(bool)
     def btn_rename_clicked(self, checked):
         item = self.widget.list_frames.currentItem()
         if not item:
             return
 
-        # Check if the item is a frame. Early returns if selected item is not a frame (e.g. a group)
         source_name = item.text(0)
         if self.editor.frames.get(source_name) is None:
             return
 
         new_name = self.get_valid_frame_name("Rename Frame", default_name=source_name)
-        if not new_name:
+        if not new_name or new_name == source_name:
             return
 
         self.editor.command(Command_RenameElement(self.editor, self.editor.frames[source_name], new_name))
         self.signal_update_tf.emit(True, True)
 
-    def get_sleep_time(self):
-        return max(5.0 / self.editor.hz, 0.1)
+    @Slot()
+    def group_valueChanged(self):
+        if getattr(self, '_refreshing', False):
+            return
+        frame = self.editor.active_frame
+        if frame is None:
+            return
+        value = self.widget.txt_group.text()
+        if frame.group != value:
+            self.editor.command(Command_SetGroup(self.editor, frame, value))
 
-    @Slot(bool, bool)
-    def update_frame_buffer(self, animation=False, reset_buffer=True):
-        if animation:
-            self.signal_load_animation.emit()
-        sleep_time = self.get_sleep_time()*1000/2  # Time takes time in ms
-        if reset_buffer:
-            self.timer_clear_buffer = QTimer(self)
-            self.timer_clear_buffer.setSingleShot(True)  # Run only once
-            self.timer_clear_buffer.timeout.connect(Frame.tf_buffer.clear)
-            self.timer_clear_buffer.start(sleep_time)
-        
-        self.timer_update_list = QTimer(self)
-        self.timer_update_list.setSingleShot(True)  # Run only once
-        self.timer_update_list.timeout.connect(self.update_tf_list)
-        self.timer_update_list.start(sleep_time*2)  
+    @Slot()
+    def frameName_valueChanged(self):
+        if getattr(self, '_refreshing', False):
+            return
+        frame = self.editor.active_frame
+        if frame is None:
+            return
+        source_name = frame.name
+        new_name = self.widget.txt_name.text()
 
+        if source_name == new_name:
+            return
+
+        existing_tf_frames = set(self.editor.all_frame_ids())
+        existing_editor_frames = set(self.editor.all_editor_frame_ids())
+
+        if new_name == "" or new_name in existing_editor_frames or (new_name in existing_tf_frames and not Frame.was_published_by_frameeditor(new_name)):
+            self.widget.txt_name.setText(source_name)
+            QtWidgets.QMessageBox.warning(self.widget, "Invalid Frame Name",
+            f"The frame name <b>{new_name}</b> already exists. Cannot create a new frame with the same name.")
+            return None
+
+        self.editor.command(Command_RenameElement(self.editor, frame, new_name))
+        self.signal_update_tf.emit(True, True)
 
     @Slot(bool)
     def btn_delete_clicked(self, checked):
         item = self.widget.list_frames.currentItem()
         if not item:
             return
-        
-        # Check if the item is a frame. Early returns if selected item is not a frame (e.g. a group)
+
         source_name = item.text(0)
         if self.editor.frames.get(source_name) is None:
             return
 
         self.editor.command(Command_RemoveElement(self.editor, self.editor.frames[source_name]))
         self.signal_update_tf.emit(True, True)
-        
+
     ## PARENTING ##
     ##
     @Slot(bool)
@@ -625,15 +760,17 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.set_parent(True)
 
     def set_parent(self, keep_absolute):
+        frame = self.editor.active_frame
         parent = self.widget.list_tf.currentItem()
-        if not parent:
-            return # none selected
+        if frame is None or not parent:
+            return
 
-        if parent.text(0) == self.editor.active_frame.name:
-            return # you can't be your own parent
-
-        self.editor.command(Command_SetParent(self.editor, self.editor.active_frame, parent.text(0), keep_absolute))
-
+        try:
+            command = Command_SetParent(self.editor, frame, parent.text(0), keep_absolute)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self.widget, "Set parent failed", str(e))
+            return
+        self.editor.command(command)
 
     ## SET BUTTONS ##
     ##
@@ -671,41 +808,72 @@ class FrameEditorGUI(ProjectPlugin, Interface):
     def set_pose(self, mode):
         source = self.widget.list_tf.currentItem()
         if not source:
-            return # none selected
+            return
 
         frame = self.editor.active_frame
-        self.editor.command(Command_AlignElement(self.editor, frame, source.text(0), mode))
-
+        if frame is None:
+            return
+        try:
+            command = Command_AlignElement(self.editor, frame, source.text(0), mode)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self.widget, "Align failed", str(e))
+            return
+        self.editor.command(command)
 
     ## RESET BUTTONS ##
     ##
     @Slot(bool)
     def btn_reset_position_rel_clicked(self, checked):
+        if self.editor.active_frame is None:
+            return
         self.editor.command(Command_SetPosition(self.editor, self.editor.active_frame, (0, 0, 0)))
+
+    def _absolute_reset_transform(self):
+        frame = self.editor.active_frame
+        if frame is None:
+            return None
+        reference = self.widget.combo_reference_frame.currentText() or "world"
+        try:
+            return frame, self._get_parent_reference_transform(frame, reference)
+        except tf2_ros.TransformException:
+            key = (id(frame), frame.parent, reference)
+            message = "No transform from '{}' to '{}'".format(reference, frame.parent)
+            self._reference_status_override = key + (message,)
+            self.widget.lab_reference_status.setText(message)
+            return None
 
     @Slot(bool)
     def btn_reset_position_abs_clicked(self, checked):
-        position, orientation = FromTransformStamped(
-            self.editor.active_frame.tf_buffer.lookup_transform(
-                self.editor.active_frame.parent, "world", rospy.Time(0)))
-        self.editor.command(Command_SetPosition(self.editor, self.editor.active_frame, position))
+        result = self._absolute_reset_transform()
+        if result is None:
+            return
+        frame, (position, orientation) = result
+        self._reference_status_override = None
+        self.editor.command(Command_SetPosition(self.editor, frame, position))
 
     @Slot(bool)
     def btn_reset_orientation_rel_clicked(self, checked):
+        if self.editor.active_frame is None:
+            return
         self.editor.command(Command_SetOrientation(self.editor, self.editor.active_frame, (0, 0, 0, 1)))
 
     @Slot(bool)
     def btn_reset_orientation_abs_clicked(self, checked):
-        position, orientation = FromTransformStamped(
-            self.editor.active_frame.listener.lookupTransform(
-                self.editor.active_frame.parent, "world", rospy.Time(0)))
-        self.editor.command(Command_SetOrientation(self.editor, self.editor.active_frame, orientation))
-
+        result = self._absolute_reset_transform()
+        if result is None:
+            return
+        frame, (position, orientation) = result
+        self._reference_status_override = None
+        self.editor.command(Command_SetOrientation(self.editor, frame, orientation))
 
     ## Spin Boxes ##
     ##
     def set_value(self, widget, symbol):
+        if getattr(self, '_refreshing', False):
+            return
         frame = self.editor.active_frame
+        if frame is None:
+            return
         value = widget.value()
 
         ## Deg to rad
@@ -713,7 +881,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
             value = value * math.pi / 180.0
 
         if frame.value(symbol) != value:
-            self.editor.command(Command_SetValue(self.editor, self.editor.active_frame, symbol, value))
+            self.editor.command(Command_SetValue(self.editor, frame, symbol, value))
 
     @Slot()
     def x_valueChanged(self):
@@ -734,47 +902,30 @@ class FrameEditorGUI(ProjectPlugin, Interface):
     def c_valueChanged(self):
         self.set_value(self.widget.txt_c, 'c')
 
-    @Slot()
-    def group_valueChanged(self):
-        value = self.widget.txt_group.text()
-        if self.editor.active_frame.group != value:
-            self.editor.command(Command_SetGroup(self.editor, self.editor.active_frame, value))
-
-    @Slot()
-    def frameName_valueChanged(self):
-        source_name = self.editor.active_frame.name
-        new_name = self.widget.txt_name.text()
-
-        # early abort when names are the same
-        if source_name == new_name:
-            return
-
-        existing_tf_frames = set(self.editor.all_frame_ids())
-        existing_editor_frames = set(self.editor.all_editor_frame_ids())
-
-        # allow recreating if frame was published by frameditor node originally
-        if new_name in existing_editor_frames or (new_name in existing_tf_frames and not Frame.was_published_by_frameeditor(new_name)):
-            self.widget.txt_name.setText(source_name)
-            QtWidgets.QMessageBox.warning(self.widget, "Invalid Frame Name",
-            f"The frame name <b>{new_name}</b> already exists. Cannot create a new frame with the same name.")
-            return None
-        
-        self.editor.command(Command_RenameElement(self.editor, self.editor.frames[source_name], new_name))
-        self.signal_update_tf.emit(True, True)
-
     ## FRAME STYLE ##
     ##
     @Slot(int)
     def frame_style_changed(self, id):
+        if getattr(self, '_refreshing', False):
+            return
+        frame = self.editor.active_frame
+        if frame is None:
+            return
         style = self.widget.combo_style.currentText().lower()
-        if self.editor.active_frame.style != style:
-            self.editor.command(Command_SetStyle(self.editor, self.editor.active_frame, style))
-
+        if frame.style != style:
+            self.editor.command(Command_SetStyle(self.editor, frame, style))
 
     ## PLUGIN ##
     ##
     def shutdown_plugin(self):
-        super(FrameEditorGUI, self).shutdown_plugin()
-        self._update_thread.kill()
+        try:
+            super(FrameEditorGUI, self).shutdown_plugin()
+        finally:
+            timer = getattr(self, '_absolute_timer', None)
+            if timer is not None:
+                timer.stop()
+            timer = getattr(self, 'timer_update_list', None)
+            if timer is not None:
+                timer.stop()
 
 # eof

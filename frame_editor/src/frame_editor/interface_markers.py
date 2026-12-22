@@ -15,51 +15,49 @@ class FrameEditor_Markers(Interface):
         self.editor.observers.append(self)
 
         self.publisher = rospy.Publisher("frame_editor_marker", Marker, queue_size=10, latch=False)
-        self.last_publish_time = rospy.Time.now()
-        self.publish_period = rospy.Duration(2.0)
-
 
     def update(self, editor, level, elements):
-
-        ## Publish all changed markers
-
         for element in elements:
             if not element:
                 continue
-            if element.marker:
+            if element.marker is not None:
                 self.publish_marker(element)
 
-
-    def publish_marker(self, element):
-
-        element.update_marker() ## ToDo
-
-        marker = copy.deepcopy(element.marker) # copy
-
+    def _make_marker(self, element, action):
+        marker = copy.deepcopy(element.marker)
         marker.header.frame_id = element.name
         marker.header.stamp = rospy.Time() # zero time
         marker.ns = "frame_editor_markers"
         marker.frame_locked = True # Tells rviz to retransform the marker into the current location of the specified frame every update cycle.
+        marker.action = action
+        return marker
 
-        if element.hidden:
-            marker.action = Marker.DELETE
+    def publish_marker(self, element):
+        if element.hidden or (element.style == "mesh" and not getattr(element, "path", "")):
+            marker = self._make_marker(element, Marker.DELETE)
         else:
-            marker.action = Marker.ADD
-
-        if element.style == "mesh":
-            if element.path == "" or element.path is None:
-                marker.action = Marker.DELETE
-
+            element.update_marker()
+            marker = self._make_marker(element, Marker.ADD)
         self.publisher.publish(marker)
 
+    def publish_current(self):
+        for element in list(self.editor.frames.values()):
+            if element.marker is not None:
+                self.publish_marker(element)
 
-    def broadcast(self, editor):
-        ## Publish with own rate
-        if (rospy.Time.now() - self.last_publish_time) >= self.publish_period:
-
-            ## Update all markers
-            self.update(editor, 0, editor.frames.values())
-
-            self.last_publish_time = rospy.Time.now()
+    def close(self):
+        for element in list(self.editor.frames.values()):
+            if element.marker is None or element.hidden:
+                continue
+            if element.style == "mesh" and not getattr(element, "path", ""):
+                continue
+            try:
+                self.publisher.publish(self._make_marker(element, Marker.DELETE))
+            except Exception:
+                pass
+        try:
+            self.publisher.unregister()
+        except Exception:
+            pass
 
 # eof

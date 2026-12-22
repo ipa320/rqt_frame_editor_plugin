@@ -1,6 +1,5 @@
 #!/usr/bin/env python
 
-import copy
 import time
 
 import rospy
@@ -12,22 +11,55 @@ from frame_editor.constructors_geometry import FromTransformStamped
 from frame_editor.objects import *
 
 
-class Command_SelectElement(QUndoCommand):
+class Command_ApplyFrames(QUndoCommand):
+    '''Replaces the complete frame mapping and selection atomically.'''
 
-    def __init__(self, editor, element):
-        QUndoCommand.__init__(self, "Select")
+    def __init__(self, editor, frames, active_frame):
+        QUndoCommand.__init__(self, "Apply frames")
         self.editor = editor
+        self.new_frames = dict(frames)
+        self.old_frames = dict(editor.frames)
+        self.new_active = active_frame
+        self.old_active = editor.active_frame
 
-        self.new_element = element
-        self.old_element = editor.active_frame
+    def _apply(self, from_frames, to_frames, from_active, to_active):
+        hidden_elements = []
+        visible_elements = []
+
+        for name, element in from_frames.items():
+            if to_frames.get(name) is not element:
+                element.hidden = True
+                hidden_elements.append(element)
+
+        for name, element in to_frames.items():
+            if from_frames.get(name) is not element:
+                element.hidden = False
+                visible_elements.append(element)
+
+        self.editor.frames = dict(to_frames)
+
+        level = 0
+        elements = []
+        if hidden_elements or visible_elements:
+            level |= 1
+            elements.extend(hidden_elements)
+            elements.extend(visible_elements)
+
+        if from_active is not to_active:
+            level |= 2
+            if from_active is not None and to_active is not None:
+                level |= 4
+
+        self.editor.active_frame = to_active
+
+        if level:
+            self.editor.add_undo_level(level, elements)
 
     def redo(self):
-        self.editor.active_frame = self.new_element
-        self.editor.add_undo_level(2, [self.new_element, self.old_element])
+        self._apply(self.old_frames, self.new_frames, self.old_active, self.new_active)
 
     def undo(self):
-        self.editor.active_frame = self.old_element
-        self.editor.add_undo_level(2, [self.new_element, self.old_element])
+        self._apply(self.new_frames, self.old_frames, self.new_active, self.old_active)
 
 
 class Command_AddElement(QUndoCommand):
@@ -56,14 +88,11 @@ class Command_RemoveElement(QUndoCommand):
         self.editor = editor
 
         self.element = element
-        
-        if editor.active_frame is element:
-            self.was_active = True
-        else:
-            self.was_active = False
+        self.deselected = False
 
     def redo(self):
-        if self.was_active:
+        self.deselected = self.editor.active_frame is self.element
+        if self.deselected:
             self.editor.active_frame = None
             self.editor.add_undo_level(2)
 
@@ -76,29 +105,9 @@ class Command_RemoveElement(QUndoCommand):
         self.element.hidden = False
         self.editor.add_undo_level(1, [self.element])
 
-        if self.was_active:
+        if self.deselected and self.editor.active_frame is None:
             self.editor.active_frame = self.element
             self.editor.add_undo_level(2)
-
-
-class Command_ClearAll(QUndoCommand):
-
-    def __init__(self, editor):
-        QUndoCommand.__init__(self, "Clear all")
-        self.editor = editor
-
-        self.elements = editor.frames
-        self.active_element = editor.active_frame
-
-    def redo(self):
-        self.editor.active_frame = None
-        self.editor.frames = {}
-        self.editor.add_undo_level(1+2, self.elements.values())
-
-    def undo(self):
-        self.editor.active_frame = self.active_element
-        self.editor.frames = self.elements
-        self.editor.add_undo_level(1+2, self.elements.values())
 
 
 class Command_AlignElement(QUndoCommand):
@@ -154,112 +163,64 @@ class Command_AlignElement(QUndoCommand):
         self.editor.add_undo_level(4, [self.element])
 
 
-class Command_CopyElement(QUndoCommand):
-    '''Copys a source frame's transformation and sets a new parent
-    '''
-
-    def __init__(self, editor, new_name, source_name, parent_name):
-        QUndoCommand.__init__(self, "Rebase")
-        self.editor = editor
-
-        if source_name in self.editor.frames:
-            element = copy.deepcopy(self.editor.frames[source_name])
-            element.name = new_name
-        else:
-            element = Frame(new_name, parent=parent_name)
-        element.parent = parent_name
-
-        # Pose
-        position, orientation = FromTransformStamped(
-            element.tf_buffer.lookup_transform(
-                parent_name, source_name, rospy.Time(0)))
-        element.position = position
-        element.orientation = orientation
-
-        self.element = element
-
-    def redo(self):
-        self.editor.frames[self.element.name] = self.element
-        self.element.hidden = False
-        self.editor.add_undo_level(1, [self.element])
-
-    def undo(self):
-        del self.editor.frames[self.element.name]
-        self.element.hidden = True
-        self.editor.add_undo_level(1, [self.element])
-
 class Command_RenameElement(QUndoCommand):
-    '''Copys a source frame's transformation and sets a new parent
-    '''
+    '''Renames a frame and updates all direct children in place.'''
 
     def __init__(self, editor, element, new_name):
         QUndoCommand.__init__(self, "Rename")
         self.editor = editor
         self.element = element
 
-        self.was_active = editor.active_frame is element
-
-        self.new_name = new_name
+        self.new_name = str(new_name)
         self.old_name = element.name
 
-        self.element.name = self.new_name
-        
-    def redo(self):
-        if self.was_active:
-            self.editor.active_frame = self.element
-            self.editor.add_undo_level(2)
+    def _rename(self, from_name, to_name):
+        if self.editor.frames.get(from_name) is self.element:
+            del self.editor.frames[from_name]
 
-        # Remove old frame
-        self.editor.frames.pop(self.old_name, None)
+        self.element.name = to_name
+        if getattr(self.element, 'marker', None) is not None:
+            self.element.update_marker()
+        self.editor.frames[to_name] = self.element
 
-        # Add new frame
-        self.element.name = self.new_name
-        self.editor.frames[self.new_name] = self.element
-        self.editor.add_undo_level(1, [self.element])
-
-        # Update parent names 
+        changed_children = []
         for frame in self.editor.frames.values():
-            if frame.parent == self.old_name:
-                frame.parent = self.new_name
-        self.editor.add_undo_level(4, [frame])
+            if frame.parent == from_name:
+                frame.parent = to_name
+                if frame is not self.element:
+                    changed_children.append(frame)
+
+        level = 1
+        active = self.editor.active_frame
+        if active is self.element:
+            level |= 2 | 4
+        elif active in changed_children:
+            level |= 4
+
+        elements = [self.element] + changed_children
+        self.editor.add_undo_level(level, elements)
+
+    def redo(self):
+        self._rename(self.old_name, self.new_name)
 
     def undo(self):
-        if self.was_active:
-            self.editor.active_frame = self.element
-            self.editor.add_undo_level(2)
+        self._rename(self.new_name, self.old_name)
 
-        self.editor.frames.pop(self.new_name, None)
 
-        self.element.name = self.old_name
-        self.editor.frames[self.old_name] = self.element
-        self.editor.add_undo_level(1, [self.element])
+class Command_SetFrame(QUndoCommand):
+    '''Updates an existing frame's pose and parent in place.'''
 
-        for frame in self.editor.frames.values():
-            if frame.parent == self.new_name:
-                frame.parent = self.old_name
-        self.editor.add_undo_level(4, [frame])
-
-class Command_RebaseElement(QUndoCommand):
-    '''Copys a source frame's transformation and sets a new parent
-    '''
-
-    def __init__(self, editor, element, source_name, new_parent):
-        QUndoCommand.__init__(self, "Rebase")
+    def __init__(self, editor, element, position, orientation, parent):
+        QUndoCommand.__init__(self, "Set frame")
         self.editor = editor
-
         self.element = element
 
+        self.new_position = tuple(position)
+        self.new_orientation = tuple(orientation)
+        self.new_parent = str(parent)
         self.old_position = element.position
         self.old_orientation = element.orientation
-
-        self.new_parent = new_parent
         self.old_parent = element.parent
-
-        # New Pose
-        self.new_position, self.new_orientation = FromTransformStamped(
-            element.tf_buffer.lookup_transform(
-                new_parent, source_name, rospy.Time(0)))
-
 
     def redo(self):
         self.element.position = self.new_position
@@ -440,36 +401,27 @@ class Command_SetStyle(QUndoCommand):
         else:
             self.new_element = Frame(element.name, element.position, element.orientation, element.parent, group=element.group)
 
-        if editor.active_frame is element:
-            self.was_active = True
-        else:
-            self.was_active = False
+    def _replace(self, old_element, new_element):
+        was_active = self.editor.active_frame is old_element
+
+        old_element.hidden = True
+        new_element.hidden = False
+
+        if self.editor.frames.get(old_element.name) is old_element:
+            del self.editor.frames[old_element.name]
+        self.editor.frames[new_element.name] = new_element
+
+        level = 1
+        if was_active:
+            self.editor.active_frame = new_element
+            level |= 2 | 4
+        self.editor.add_undo_level(level, [old_element, new_element])
 
     def redo(self):
-        del self.editor.frames[self.old_element.name]
-        self.old_element.hidden = True
-
-        self.editor.frames[self.new_element.name] = self.new_element
-        self.new_element.hidden = False
-
-        self.editor.add_undo_level(1+4, [self.new_element, self.old_element])
-
-        if self.was_active:
-            self.editor.active_frame = self.new_element
-            self.editor.add_undo_level(2)
+        self._replace(self.old_element, self.new_element)
 
     def undo(self):
-        del self.editor.frames[self.new_element.name]
-        self.new_element.hidden = True
-
-        self.editor.frames[self.old_element.name] = self.old_element
-        self.old_element.hidden = False
-
-        self.editor.add_undo_level(1+4, [self.new_element, self.old_element])
-
-        if self.was_active:
-            self.editor.active_frame = self.old_element
-            self.editor.add_undo_level(2)
+        self._replace(self.new_element, self.old_element)
 
 
 class Command_SetStyleColor(QUndoCommand):
@@ -510,7 +462,6 @@ class Command_SetSize(QUndoCommand):
         self.editor.add_undo_level(4, [self.element])
 
 
-
 class Command_SetGeometry(QUndoCommand):
 
     def __init__(self, editor, element, parameter, value):
@@ -532,6 +483,7 @@ class Command_SetGeometry(QUndoCommand):
         setattr(self.element, self.parameter, self.old_value)
         self.element.update_marker()
         self.editor.add_undo_level(4, [self.element])
+
 
 class Command_SetGroup(QUndoCommand):
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 
+import copy
 import time
 
 import rospy
@@ -13,7 +14,6 @@ import yaml
 from frame_editor.constructors_geometry import *
 from frame_editor.constructors_std import *
 from frame_editor.srv import *
-from frame_editor import utils_tf
 
 from geometry_msgs.msg import Pose
 
@@ -54,12 +54,13 @@ class Frame(object):
 
     @staticmethod
     def was_published_by_frameeditor(name):
-        tf2_structure_in_yaml = Frame.tf_buffer.all_frames_as_yaml()
-        tf2_structure = yaml.load(tf2_structure_in_yaml, Loader=yaml.Loader)
         try:
-            bc = tf2_structure[name]["broadcaster"]
+            tf2_structure_in_yaml = Frame.tf_buffer.all_frames_as_yaml()
+            tf2_structure = yaml.load(
+                tf2_structure_in_yaml, Loader=yaml.BaseLoader)
+            bc = tf2_structure[str(name)]["broadcaster"]
             return bc == rospy.get_name()
-        except KeyError:
+        except Exception:
             return False
 
     @classmethod
@@ -111,17 +112,25 @@ class Frame(object):
             self.orientation = tuple(tft.quaternion_from_euler(*rpy))
 
     def set_group(self, group):
-        self.group = group  
-        
-    @staticmethod
-    def can_transform(target_frame, source_frame, time_):
-        return utils_tf.can_transform(
-            Frame.tf_buffer, target_frame, source_frame, time_)
+        self.group = group
 
-    @staticmethod
-    def wait_for_transform(target_frame, source_frame, timeout):
-        return utils_tf.wait_for_transform(
-            Frame.tf_buffer, target_frame, source_frame, timeout)
+    def clone(self, name, position, orientation, parent):
+        element = copy.copy(self)
+        state = {
+            key: value for key, value in self.__dict__.items()
+            if key != 'pinned_frame'
+        }
+        element.__dict__ = copy.deepcopy(state)
+        element.pinned_frame = None
+        element.name = str(name)
+        element.position = tuple(position)
+        element.orientation = tuple(orientation)
+        element.parent = str(parent)
+        element.hidden = False
+        if element.marker is not None:
+            element.marker.id = Frame.create_new_id()
+            element.update_marker()
+        return element
 
 
 class Object_Geometry(Frame):

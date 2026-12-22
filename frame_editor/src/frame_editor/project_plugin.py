@@ -18,6 +18,7 @@ class ProjectPlugin(Plugin):
         ## Main widget
         self.widget = self.create_main_widget()
         context.add_widget(self.widget)
+        self.editor.file_path_changed.connect(self.update_current_filename)
 
         ## Menus
         self.create_menus()
@@ -103,63 +104,57 @@ class ProjectPlugin(Plugin):
 
     def new_file(self):
         if self.ok_to_continue():
-            ## Create new empty app-root
-            #self.editor.undo_stack.clear()
             self.load_file("")
 
-            ## Set file name to undefined
-            self.update_current_filename()
-
     def open(self):
-        if self.ok_to_continue():
+        if not self.ok_to_continue():
+            return
 
-            file_name, stuff = QtWidgets.QFileDialog.getOpenFileName(self.widget,
-                "Select a file to open", self.settings.value('last_folder', ''), self.file_type)
+        file_name, stuff = QtWidgets.QFileDialog.getOpenFileName(self.widget,
+            "Select a file to open", self.settings.value('last_folder', ''), self.file_type)
 
-            if not file_name == "":
-                if self.editor.get_file_name() == "":
-                    self.load_file(file_name)
-                else:
-                    # Already some file loaded
-                    # Ask to add or replace
-                    rospy.logwarn("current filename '{}'".format(self.editor.get_file_name()))
-                    choice = QtWidgets.QMessageBox.question(self.widget,
-                                                           "Keep current frames?",
-                                                           "Do you want to keep frames in your list, which are not in the currently loaded file?",
-                                                            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.Yes)
-                    if choice == QtWidgets.QMessageBox.Yes:
-                        self.load_file(file_name)
-                        # trigger asterisk (content actually changed)
-                        self.clean_changed(False)
-                    else:
-                        self.load_file("")
-                        self.load_file(file_name)
+        if file_name == "":
+            return
+
+        replace = False
+        if self.editor.get_file_name() != "":
+            # Already some file loaded
+            # Ask to add or replace
+            rospy.logwarn("current filename '{}'".format(self.editor.get_file_name()))
+            choice = QtWidgets.QMessageBox.question(self.widget,
+                                                   "Keep current frames?",
+                                                   "Do you want to keep frames in your list, which are not in the currently loaded file?",
+                                                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.Yes)
+            replace = choice != QtWidgets.QMessageBox.Yes
+
+        self.load_file(file_name, replace=replace)
 
 
-    def load_file(self, file_name):
-        if not self.editor.load_file(file_name):
-            rospy.logerr("ERROR LOADING FILE")
+    def load_file(self, file_name, replace=False):
+        try:
+            if not self.editor.load_file(file_name, replace=replace):
+                rospy.logerr("ERROR LOADING FILE")
+                return False
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self.widget, "Open failed", str(e))
             return False
-        else:
-            self.update_current_filename()
 
-            if file_name:
-                self.settings.setValue('last_folder', os.path.dirname(file_name))
-                self.settings.sync()
-            return True
+        if file_name:
+            self.settings.setValue('last_folder', os.path.dirname(file_name))
+            self.settings.sync()
+        return True
 
     def ok_to_continue(self):
         """If the file has been modified, the user is asked, whether he wants to save it first or not.
         Returns True when the file has been saved or was unmodified.
-        Returns False when the user reconsiders in case of an unmodified file.
+        Returns False when the user reconsiders or the save did not complete.
         """
         if self.widget.isWindowModified():
             reply = QtWidgets.QMessageBox.warning(self.widget, "frame editor",
                 "The file has been modified.\nDo you want to save your changes?",
                 QtWidgets.QMessageBox.Yes |
                 QtWidgets.QMessageBox.No |
-                QtWidgets.QMessageBox.Cancel |
-                QtWidgets.QMessageBox.Escape,
+                QtWidgets.QMessageBox.Cancel,
                 QtWidgets.QMessageBox.Yes)
 
             if reply == QtWidgets.QMessageBox.Yes:
@@ -189,13 +184,17 @@ class ProjectPlugin(Plugin):
             return self.save_file(file_name)
 
     def save_file(self, file_name):
-        if not self.write_file(file_name):
+        try:
+            saved = self.write_file(file_name)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self.widget, "Save failed", str(e))
+            return False
+        if not saved:
+            QtWidgets.QMessageBox.warning(self.widget, "Save failed", "Could not write file")
             rospy.logwarn("Saving canceled")
             return False
-        else:
-            self.update_current_filename()
-            rospy.loginfo("File saved")
-            return True
+        rospy.loginfo("File saved")
+        return True
 
     def write_file(self, file_name):
         raise NotImplementedError
@@ -207,53 +206,59 @@ class ProjectPlugin(Plugin):
         shown_name = "Untitled"
         if not file_name == "":
             shown_name = file_name
-        
+
         return shown_name
 
     def update_current_filename(self):
-        ## Set clean
-        self.editor.undo_stack.setClean()
-        self.widget.setWindowModified(False)
-
-        ## Window title
-        shown_name = self.get_shown_name()
-
-        self.widget.lab_file_name.setText(self.tr('{} - {}'.format(shown_name, "frame editor")))
+        if not hasattr(self, 'widget') or self.widget is None:
+            return
+        try:
+            shown_name = self.get_shown_name()
+            if self.widget.isWindowModified():
+                shown_name += " *"
+            self.widget.lab_file_name.setText(self.tr('{} - {}'.format(shown_name, "frame editor")))
+        except RuntimeError:
+            return
 
     def stripped_name(self, full_name):
         return QtCore.QFileInfo(full_name).fileName()
 
     def clean_changed(self, is_clean):
-        self.widget.setWindowModified(not is_clean)
-
-        # set file name label
-        modified_identifier = "*" if self.widget.isWindowModified else ""
-        shown_name = self.get_shown_name()
-        self.widget.lab_file_name.setText(self.tr('{}{} - {}'.format(shown_name, modified_identifier, "frame editor")))
+        if not hasattr(self, 'widget') or self.widget is None:
+            return
+        try:
+            self.widget.setWindowModified(not is_clean)
+        except RuntimeError:
+            return
+        self.update_current_filename()
 
 
 
     ## PLUGIN ##
     ##
     def shutdown_plugin(self):
-        #self._update_thread.kill()
+        try:
+            ## Ask for permission to close
+            autosaved = False
+            autosave_path = None
+            if self.widget.isWindowModified():
+                if self.editor.get_full_file_path() != "":
+                    autosave_path = self.editor.get_full_file_path()+".autosave"
+                    autosaved = self.save_file(autosave_path)
+                reply = QtWidgets.QMessageBox.warning(self.widget, "frame editor",
+                    "The file has been modified.\nDo you want to save your changes before exiting (Save As...)?",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No)
 
-        ## Ask for permission to close
-        if self.widget.isWindowModified():
-            if self.editor.get_file_name() != "":
-                autosave_path = self.editor.get_full_file_path()+".autosave"
-                self.save_file(autosave_path)
-                autosaved = True
-            reply = QtWidgets.QMessageBox.warning(self.widget, "frame editor",
-                "The file has been modified.\nDo you want to save your changes before exiting (Save As...)?",
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Default,
-                QtWidgets.QMessageBox.No)
-
-            if reply == QtWidgets.QMessageBox.Yes:
-                self.save_as()
-            if autosaved:
-                os.remove(autosave_path)
-        # unregister interfaces
+                if reply == QtWidgets.QMessageBox.Yes:
+                    self.save_as()
+                if autosaved and autosave_path and os.path.exists(autosave_path):
+                    try:
+                        os.remove(autosave_path)
+                    except OSError:
+                        pass
+        finally:
+            self.editor.shutdown()
 
 
     def save_settings(self, plugin_settings, instance_settings):
