@@ -15,8 +15,6 @@ from frame_editor.constructors_geometry import *
 from frame_editor.constructors_std import *
 from frame_editor.srv import *
 
-from geometry_msgs.msg import Pose
-
 from visualization_msgs.msg import InteractiveMarkerControl, Marker
 import rospkg
 
@@ -38,6 +36,7 @@ class Frame(object):
         self.color = (0.0, 0.5, 0.5, 0.75)
         self.group = str(group)
         self.pinned_frame = None
+        self.pinned_frame_name = None
 
         self.hidden = False
         self.marker = None
@@ -118,10 +117,11 @@ class Frame(object):
         element = copy.copy(self)
         state = {
             key: value for key, value in self.__dict__.items()
-            if key != 'pinned_frame'
+            if key not in ('pinned_frame', 'pinned_frame_name')
         }
         element.__dict__ = copy.deepcopy(state)
         element.pinned_frame = None
+        element.pinned_frame_name = None
         element.name = str(name)
         element.position = tuple(position)
         element.orientation = tuple(orientation)
@@ -142,7 +142,7 @@ class Object_Geometry(Frame):
         ## TODO: put this into interface_marker.py
         self.marker = Marker()
         self.marker.scale = NewVector3(1, 1, 1)
-        self.marker.pose = Pose()
+        self.marker.pose = ToPose((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
         self.marker.color = NewColor(self.color[0], self.color[1], self.color[2], self.color[3])
         self.marker.id = Frame.create_new_id()
         #self.marker.lifetime = 0 # forever
