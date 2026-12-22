@@ -1,0 +1,4 @@
+<launch>
+  <node pkg="frame_editor" type="editor.py" name="editor" ns="headless" args="--rate 200" output="screen"/>
+  <test test-name="frame_editor_regression" pkg="frame_editor" type="test_frame_editor_regression.py" time-limit="180.0"/>
+</launch>

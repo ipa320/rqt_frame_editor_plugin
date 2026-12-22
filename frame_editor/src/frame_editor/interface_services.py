@@ -1,14 +1,13 @@
 #!/usr/bin/env python
 
-import copy
-import time
+import os
 
 import rospy
-import os
+import tf2_ros
 
 from frame_editor.objects import *
 from frame_editor.commands import *
-from frame_editor.interface import Interface
+from frame_editor.interface import Interface, EditorClosed
 
 from frame_editor.constructors_geometry import *
 from frame_editor.constructors_std import *
@@ -21,20 +20,48 @@ class FrameEditor_Services(Interface):
     def __init__(self, frame_editor):
 
         self.editor = frame_editor
+        self.services = []
 
-        rospy.Service("~align_frame", AlignFrame, self.callback_align_frame)
-        rospy.Service("~edit_frame", EditFrame, self.callback_edit_frame)
-        rospy.Service("~get_frame", GetFrame, self.callback_get_frame)
-        rospy.Service("~get_frame_names", GetFrameNames, self.callback_get_frame_names)
-        rospy.Service("~remove_frame", RemoveFrame, self.callback_remove_frame)
-        rospy.Service("~set_frame", SetFrame, self.callback_set_frame)
-        rospy.Service("~set_parent", SetParentFrame, self.callback_set_parent_frame)
-        rospy.Service("~copy_frame", CopyFrame, self.callback_copy_frame)
-        rospy.Service("~rename_frame", RenameFrame, self.callback_rename_frame)
+        registrations = [
+            ("~align_frame", AlignFrame, self.callback_align_frame),
+            ("~edit_frame", EditFrame, self.callback_edit_frame),
+            ("~get_frame", GetFrame, self.callback_get_frame),
+            ("~get_frame_names", GetFrameNames, self.callback_get_frame_names),
+            ("~remove_frame", RemoveFrame, self.callback_remove_frame),
+            ("~set_frame", SetFrame, self.callback_set_frame),
+            ("~set_parent", SetParentFrame, self.callback_set_parent_frame),
+            ("~copy_frame", CopyFrame, self.callback_copy_frame),
+            ("~rename_frame", RenameFrame, self.callback_rename_frame),
+            ("~load_yaml", LoadYaml, self.callback_load_yaml),
+            ("~save_yaml", SaveYaml, self.callback_save_yaml),
+        ]
 
-        rospy.Service("~load_yaml", LoadYaml, self.callback_load_yaml)
-        rospy.Service("~save_yaml", SaveYaml, self.callback_save_yaml)
+        try:
+            for service_name, service_type, callback in registrations:
+                handle = rospy.Service(
+                    service_name, service_type, self._make_handler(callback))
+                self.services.append(handle)
+        except Exception:
+            self.close()
+            raise
 
+    def _make_handler(self, callback):
+        def handler(request):
+            try:
+                return self.editor.call_on_owner(
+                    lambda: callback(request))
+            except EditorClosed as e:
+                raise rospy.ServiceException(str(e))
+        return handler
+
+    def close(self):
+        services = self.services
+        self.services = []
+        for handle in services:
+            try:
+                handle.shutdown("frame editor closed")
+            except Exception:
+                pass
 
     def callback_align_frame(self, request):
         rospy.loginfo("> Request to align frame {} with frame {} mode {}".format(request.name, request.source_name, request.mode))
@@ -66,7 +93,14 @@ class FrameEditor_Services(Interface):
             if m & 16: mode.append("b")
             if m & 32: mode.append("c")
 
-            self.editor.command(Command_AlignElement(self.editor, frame, request.source_name, mode))
+            try:
+                command = Command_AlignElement(
+                    self.editor, frame, request.source_name, mode)
+            except Exception as e:
+                rospy.logerr(" Error: Cannot align frame: {}".format(e))
+                response.error_code = 9
+                return response
+            self.editor.command(command)
 
         return response
 
@@ -79,7 +113,7 @@ class FrameEditor_Services(Interface):
 
         if request.name == "":
             ## Reset
-            self.editor.command(Command_SelectElement(self.editor, None))
+            self.editor.select_frame(None)
 
         elif request.name not in self.editor.frames:
             rospy.logerr(" Error: Frame not found: {}".format(request.name))
@@ -87,7 +121,7 @@ class FrameEditor_Services(Interface):
 
         else:
             ## Set
-            self.editor.command(Command_SelectElement(self.editor, self.editor.frames[request.name]))
+            self.editor.select_frame(request.name)
 
         return response
 
@@ -114,7 +148,7 @@ class FrameEditor_Services(Interface):
             response.pose = ToPose(f.position, f.orientation)
 
         return response
-    
+
 
     def callback_get_frame_names(self, request):
         rospy.loginfo("> Request to get frame names")
@@ -158,20 +192,22 @@ class FrameEditor_Services(Interface):
             response.error_code = 1
             return response
 
-        if request.parent == "":
-            if request.name in self.editor.frames:
-                request.parent = self.editor.frames[request.name].parent
-            else:
+        position = FromPoint(request.pose.position)
+        orientation = FromQuaternion(request.pose.orientation)
+
+        if request.name in self.editor.frames:
+            frame = self.editor.frames[request.name]
+            parent = request.parent if request.parent != "" else frame.parent
+            self.editor.command(
+                Command_SetFrame(self.editor, frame, position, orientation, parent))
+        else:
+            if request.parent == "":
                 rospy.logerr("Error: No parent given and frame previously not existing")
                 response.error_code = 2
                 return response
+            f = Frame(request.name, position, orientation, request.parent)
+            self.editor.command(Command_AddElement(self.editor, f))
 
-        f = Frame(request.name,
-                  FromPoint(request.pose.position),
-                  FromQuaternion(request.pose.orientation),
-                  request.parent)
-        self.editor.command(Command_AddElement(self.editor, f))
-        
         response.error_code = 0
         return response
 
@@ -190,9 +226,19 @@ class FrameEditor_Services(Interface):
             rospy.logerr(" Error: No parent_name given")
             response.error_code = 2
 
+        elif request.name not in self.editor.frames:
+            rospy.logerr(" Error: Frame not found: {}".format(request.name))
+            response.error_code = 3
+
         else:
             f = self.editor.frames[request.name]
-            self.editor.command(Command_SetParent(self.editor, f, request.parent, request.keep_absolute))
+            try:
+                command = Command_SetParent(self.editor, f, request.parent, request.keep_absolute)
+            except Exception as e:
+                rospy.logerr(" Error: Cannot set parent: {}".format(e))
+                response.error_code = 9
+                return response
+            self.editor.command(command)
 
         return response
 
@@ -233,51 +279,65 @@ class FrameEditor_Services(Interface):
         if request.name == "":
             rospy.logerr(" Error: No name given")
             response.error_code = 1
+            return response
 
-        elif request.source_name == "":
+        if request.source_name == "":
             rospy.logerr(" Error: No source name given")
             response.error_code = 3
+            return response
 
+        destination = self.editor.frames.get(request.name)
+        source = self.editor.frames.get(request.source_name)
+
+        if request.parent != "":
+            parent_name = request.parent
+        elif destination is not None:
+            parent_name = destination.parent
+        elif source is not None:
+            parent_name = source.parent
         else:
-            t = time.time()
+            rospy.logerr(" Error: No parent name given")
+            response.error_code = 3
+            return response
 
-            try:
-                # If not existing yet: create frame
-                if request.name not in self.editor.frames:
-                    rospy.loginfo(">> add")
+        try:
+            if source is not None and parent_name == source.parent:
+                position = source.position
+                orientation = source.orientation
+            else:
+                position, orientation = FromTransformStamped(
+                    Frame.tf_buffer.lookup_transform(
+                        parent_name, request.source_name, rospy.Time(0)))
+        except tf2_ros.TransformException as e:
+            rospy.logerr("Frame editor Copy: cannot transform from '{}' to '{}': {}".format(
+                request.source_name, parent_name, e))
+            response.error_code = 9
+            return response
+        except Exception as e:
+            rospy.logerr("Frame editor Copy: invalid transform from '{}' to '{}': {}".format(
+                request.source_name, parent_name, e))
+            response.error_code = 9
+            return response
 
-                    # No parent specified: use source's parent
-                    if request.parent == "":
-                        if request.source_name in self.editor.frames:
-                            request.parent = self.editor.frames[request.source_name].parent
-                        else:
-                            rospy.logerr(" Error: No parent name given")
-                            response.error_code = 3
-                            return response
-
-                    Frame.wait_for_transform(request.source_name, request.parent, rospy.Duration(1.0))
-                    self.editor.command(Command_CopyElement(self.editor, request.name, request.source_name, request.parent))
-                    Frame.wait_for_transform(request.parent, request.name, rospy.Duration(1.0))
-
-
+        try:
+            if destination is not None:
+                command = Command_SetFrame(
+                    self.editor, destination, position, orientation, parent_name)
+            else:
+                if source is not None:
+                    element = source.clone(
+                        request.name, position, orientation, parent_name)
                 else:
-                    frame = self.editor.frames[request.name]
-
-                    Frame.wait_for_transform(request.source_name, request.parent, rospy.Duration(1.0))
-                    if (request.parent != "") and (frame.parent != request.parent):
-                        rospy.loginfo(">> rebase")
-                        self.editor.command(Command_RebaseElement(self.editor, frame, request.source_name, request.parent))
-                    else:
-                        rospy.loginfo(">> align")
-                        self.editor.command(Command_AlignElement(self.editor, frame, request.source_name, ['x', 'y', 'z', 'a', 'b', 'c']))
-                    Frame.wait_for_transform(frame.parent, frame.name, rospy.Duration(1.0))
-
-            except Exception as e:
-                rospy.logerr("Error: unhandled exception {}".format(e))
-                response.error_code = 9
+                    element = Frame(
+                        request.name, position, orientation, parent_name)
+                command = Command_AddElement(self.editor, element)
+            self.editor.command(command)
+        except Exception as e:
+            rospy.logerr("Frame editor Copy: cannot commit copy: {}".format(e))
+            response.error_code = 9
 
         return response
-    
+
     def callback_rename_frame(self, request):
         rospy.loginfo("> Request to rename frame '{}' with new name '{}'".format(request.source_name, request.new_name))
 
@@ -295,7 +355,7 @@ class FrameEditor_Services(Interface):
         elif request.source_name not in self.editor.frames:
             rospy.logerr(f" Error: Source Frame not found: {request.source_name}")
             response.error_code = 2
-            
+
         elif request.new_name in self.editor.frames:
             rospy.logerr(f" Error: New frame name already exists: {request.new_name}")
             response.error_code = 4
