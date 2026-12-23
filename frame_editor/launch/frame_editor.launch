@@ -4,11 +4,13 @@
     <arg name="rviz_follow_rows" default="false"/>
     <arg name="filter_style" default="grey"/>
     <arg name="demo_external_frames" default="true"/>
+    <arg name="paths_file" default="$(find frame_editor)/etc/paths_demo.yaml"/>
 
     <node pkg="rqt_gui" type="rqt_gui" name="frame_editor"
         args="--standalone frame_editor --args -s --load '$(find frame_editor)/etc/frames.yaml' --rate 200 --filter_style $(arg filter_style)"
         output="screen">
         <param name="rviz_follow_rows" type="bool" value="$(arg rviz_follow_rows)"/>
+        <param name="paths_file" type="string" value="$(arg paths_file)"/>
     </node>
 
     <node pkg="rviz" type="rviz" name="rviz" unless="$(arg rviz_follow_rows)" args="-d $(find frame_editor)/etc/frame_editor.rviz"/>

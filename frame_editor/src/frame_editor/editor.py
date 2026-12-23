@@ -27,27 +27,7 @@ from frame_editor.interface_interactive_marker import FrameEditor_InteractiveMar
 from frame_editor.interface_services import FrameEditor_Services
 from frame_editor.interface_markers import FrameEditor_Markers
 from frame_editor.interface_tf import FrameEditor_TF
-
-
-## Isolated YAML loader: like yaml.SafeLoader, but without the rosparam
-## !radians / !degrees constructors, which evaluate arbitrary expressions.
-## A subclass never mutates the shared SafeLoader registries.
-class _SafeFrameLoader(yaml.SafeLoader):
-
-    _DANGEROUS_TAGS = ('!radians', '!degrees')
-
-    def __init__(self, stream):
-        super(_SafeFrameLoader, self).__init__(stream)
-        self.yaml_constructors = {
-            tag: constructor
-            for tag, constructor in yaml.SafeLoader.yaml_constructors.items()
-            if tag not in self._DANGEROUS_TAGS
-        }
-        self.yaml_implicit_resolvers = {
-            prefix: [(tag, pattern) for tag, pattern in resolvers
-                     if tag not in self._DANGEROUS_TAGS]
-            for prefix, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
-        }
+from frame_editor.safe_yaml import SafeFrameLoader
 
 
 class _OwnerRequest(object):
@@ -69,6 +49,7 @@ class FrameEditor(QtCore.QObject):
 
     file_path_changed = QtCore.Signal()
     topology_warning_changed = QtCore.Signal(str)
+    frame_renamed = QtCore.Signal(str, str)
     _dispatch_requested = QtCore.Signal(object)
 
     def __init__(self, context=None):
@@ -262,8 +243,9 @@ class FrameEditor(QtCore.QObject):
 
         tf = self.tf_dict()
         for name in list(self._retired_owned_ids):
-            entry = tf.get(name)
-            if isinstance(entry, dict) and entry.get("broadcaster") != rospy.get_name():
+            if name in owned:
+                continue
+            if self.is_external_tf_entry(tf.get(name)):
                 self._retired_owned_ids.discard(name)
 
         excluded = set(owned) | self._retired_owned_ids
@@ -342,6 +324,26 @@ class FrameEditor(QtCore.QObject):
     @staticmethod
     def frame_is_temporary(frame_id):
         return str(frame_id).startswith('_')
+
+    @staticmethod
+    def is_external_tf_entry(entry):
+        """Whether TF metadata identifies a live non-editor broadcaster."""
+        if not isinstance(entry, dict):
+            return False
+        broadcaster = entry.get("broadcaster")
+        if not isinstance(broadcaster, str):
+            return False
+        broadcaster = broadcaster.strip()
+        if not broadcaster:
+            return False
+        if broadcaster == rospy.get_name():
+            return False
+        if broadcaster.lower() in ("unknown", "authority undetectable"):
+            return False
+        return True
+
+    def retired_frame_ids(self):
+        return set(self._retired_owned_ids)
 
     @staticmethod
     def all_frame_ids(include_temp=True):
@@ -510,13 +512,13 @@ class FrameEditor(QtCore.QObject):
     def load_first_yaml_document(file_name):
         """Read the first YAML document of a project file.
 
-        Uses the isolated _SafeFrameLoader so rosparam-style !radians /
+        Uses the isolated SafeFrameLoader so rosparam-style !radians /
         !degrees payloads are never evaluated. Explicit unknown tags (including
         !radians, !degrees and any !!python/... tag) raise yaml.ConstructorError.
         Returns the first document, or None if the file has no documents.
         """
         with open(file_name, 'r', encoding='utf-8') as stream:
-            documents = yaml.load_all(stream, Loader=_SafeFrameLoader)
+            documents = yaml.load_all(stream, Loader=SafeFrameLoader)
             for document in documents:
                 return document
             return None

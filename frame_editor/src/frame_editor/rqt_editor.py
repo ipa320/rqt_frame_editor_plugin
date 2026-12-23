@@ -23,6 +23,7 @@ from frame_editor.interface import Interface
 
 ## Views
 from frame_editor.interface_gui import FrameEditor_StyleWidget
+from frame_editor.paths_panel import PathsPanel
 
 
 class LoadingTreeWidgetItem(QTreeWidgetItem):
@@ -72,12 +73,19 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.editor.parse_args(context.argv())
         self.editor.init_views()
 
-        if rospy.get_param('~rviz_follow_rows', False):
-            try:
+        try:
+            self.interface_paths.start()
+            if rospy.get_param('~rviz_follow_rows', False):
                 self.editor.interface_markers.enable_follow_rows()
+        except Exception:
+            try:
+                panel = getattr(self, 'interface_paths', None)
+                if panel is not None:
+                    panel.shutdown()
             except Exception:
-                self.editor.shutdown()
-                raise
+                pass
+            self.editor.shutdown()
+            raise
 
         self._editable_color = self._read_color_setting(
             'editable_frame_color', '#0033cc')
@@ -90,6 +98,8 @@ class FrameEditorGUI(ProjectPlugin, Interface):
             'rviz_include_external', True)
         self._axis_scale = self._read_float_setting(
             'rviz_axis_scale', 1.0, 0.05, 10.0)
+        self._path_scale = self._read_float_setting(
+            'rviz_path_scale', 1.0, 0.05, 10.0)
         self._overlay_alpha = self._read_float_setting(
             'rviz_overlay_alpha', 1.0, 0.0, 1.0)
         self._set_overlay_controls()
@@ -140,6 +150,14 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.interface_style = FrameEditor_StyleWidget(self.editor)
 
         widget.style_frame.layout().addWidget(self.interface_style.get_widget())
+
+        self.interface_paths = PathsPanel(
+            self.editor,
+            is_active=lambda: (
+                widget.editor_tabs.currentWidget() is widget.paths_page))
+        self.editor.paths_panel = self.interface_paths
+        widget.paths_frame.layout().addWidget(
+            self.interface_paths.get_widget())
 
         ## Connections ##
         ##
@@ -195,6 +213,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self._absolute_timer.setInterval(200)
         self._absolute_timer.timeout.connect(self.update_absolute_fields)
         self._absolute_timer.timeout.connect(self.update_measurement)
+        self._absolute_timer.timeout.connect(self.interface_paths.refresh)
 
         self.last_selected_frame = None
         widget.pinned_box.setEnabled(False)
@@ -283,6 +302,15 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self._axis_scale_spin.setToolTip(
             "Scale factor for RViz axes and frame labels (1.0 = default size)")
         overlay_layout.addRow("Axis scale:", self._axis_scale_spin)
+        self._path_scale_spin = QtWidgets.QDoubleSpinBox(overlay_group)
+        self._path_scale_spin.setRange(0.05, 10.0)
+        self._path_scale_spin.setDecimals(2)
+        self._path_scale_spin.setSingleStep(0.1)
+        self._path_scale_spin.setValue(1.0)
+        self._path_scale_spin.setToolTip(
+            "Scale factor for RViz path lines, markers and labels "
+            "(1.0 = default size)")
+        overlay_layout.addRow("Path scale:", self._path_scale_spin)
         self._overlay_alpha_spin = QtWidgets.QDoubleSpinBox(overlay_group)
         self._overlay_alpha_spin.setRange(0.0, 1.0)
         self._overlay_alpha_spin.setDecimals(2)
@@ -298,6 +326,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self._show_names = True
         self._include_external = True
         self._axis_scale = 1.0
+        self._path_scale = 1.0
         self._overlay_alpha = 1.0
 
         button_box = QtWidgets.QDialogButtonBox(
@@ -321,6 +350,8 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self._include_external_checkbox.toggled.connect(
             self._overlay_settings_changed)
         self._axis_scale_spin.valueChanged.connect(
+            self._overlay_settings_changed)
+        self._path_scale_spin.valueChanged.connect(
             self._overlay_settings_changed)
         self._overlay_alpha_spin.valueChanged.connect(
             self._overlay_settings_changed)
@@ -367,6 +398,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
             self._show_names_checkbox,
             self._include_external_checkbox,
             self._axis_scale_spin,
+            self._path_scale_spin,
             self._overlay_alpha_spin,
         )
         blocked = [widget.blockSignals(True) for widget in widgets]
@@ -376,6 +408,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
             self._show_names_checkbox.setChecked(self._show_names)
             self._include_external_checkbox.setChecked(self._include_external)
             self._axis_scale_spin.setValue(self._axis_scale)
+            self._path_scale_spin.setValue(self._path_scale)
             self._overlay_alpha_spin.setValue(self._overlay_alpha)
         finally:
             for widget, was_blocked in zip(widgets, blocked):
@@ -389,6 +422,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self._show_names = self._show_names_checkbox.isChecked()
         self._include_external = self._include_external_checkbox.isChecked()
         self._axis_scale = self._axis_scale_spin.value()
+        self._path_scale = self._path_scale_spin.value()
         self._overlay_alpha = self._overlay_alpha_spin.value()
         self.settings.setValue('rviz_show_axes', self._show_axes)
         self.settings.setValue('rviz_show_shapes', self._show_shapes)
@@ -396,6 +430,7 @@ class FrameEditorGUI(ProjectPlugin, Interface):
         self.settings.setValue(
             'rviz_include_external', self._include_external)
         self.settings.setValue('rviz_axis_scale', self._axis_scale)
+        self.settings.setValue('rviz_path_scale', self._path_scale)
         self.settings.setValue('rviz_overlay_alpha', self._overlay_alpha)
         self.settings.sync()
         self._apply_overlay_settings()
@@ -412,6 +447,9 @@ class FrameEditorGUI(ProjectPlugin, Interface):
             show_names=self._show_names,
             axis_scale=self._axis_scale,
             alpha=self._overlay_alpha)
+        panel = getattr(self, 'interface_paths', None)
+        if panel is not None:
+            panel.set_path_scale(self._path_scale)
 
     @staticmethod
     def _update_color_button(button, color):
@@ -1345,6 +1383,13 @@ class FrameEditorGUI(ProjectPlugin, Interface):
     ##
     def shutdown_plugin(self):
         try:
+            panel = getattr(self, 'interface_paths', None)
+            if panel is not None:
+                try:
+                    panel.shutdown()
+                except Exception as e:
+                    rospy.logerr(
+                        "Frame editor paths shutdown error: {}".format(e))
             super(FrameEditorGUI, self).shutdown_plugin()
         finally:
             timer = getattr(self, '_absolute_timer', None)

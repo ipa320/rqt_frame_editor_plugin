@@ -15,6 +15,16 @@
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
    <item>
+    <widget class="QTabWidget" name="editor_tabs">
+     <property name="currentIndex">
+      <number>0</number>
+     </property>
+     <widget class="QWidget" name="frames_page">
+      <attribute name="title">
+       <string>Frames</string>
+      </attribute>
+      <layout class="QVBoxLayout" name="frames_page_layout">
+   <item>
     <widget class="QLabel" name="lab_file_name">
      <property name="text">
       <string>New file - frame editor</string>
@@ -1193,6 +1203,28 @@
       <layout class="QVBoxLayout" name="all_frames"/>
      </item>
     </layout>
+   </item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="paths_page">
+      <attribute name="title">
+       <string>Paths</string>
+      </attribute>
+      <layout class="QVBoxLayout" name="paths_page_layout">
+       <item>
+        <widget class="QFrame" name="paths_frame">
+         <property name="frameShape">
+          <enum>QFrame::NoFrame</enum>
+         </property>
+         <property name="frameShadow">
+          <enum>QFrame::Raised</enum>
+         </property>
+         <layout class="QVBoxLayout" name="paths_layout"/>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+    </widget>
    </item>
   </layout>
  </widget>

@@ -101,6 +101,15 @@ class ProjectPlugin(Plugin):
         tool_bar.addWidget(redoButton)
         #tool_bar.addSeparator()
 
+        ## Keep frame document actions scoped to the Frames page
+        frames_page = getattr(self.widget, 'frames_page', None)
+        for action in (newAction, openAction, saveAction, saveAsAction,
+                       undoAction, redoAction):
+            action.setShortcutContext(
+                QtCore.Qt.WidgetWithChildrenShortcut)
+            if frames_page is not None:
+                frames_page.addAction(action)
+
 
     def new_file(self):
         if self.ok_to_continue():
