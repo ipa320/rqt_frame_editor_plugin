@@ -37,6 +37,7 @@
   <depend>rqt_gui_py</depend>
 
   <exec_depend>qt_gui_py_common</exec_depend>
+  <exec_depend>trajectory_msgs</exec_depend>
 
   <build_depend>message_generation</build_depend>
   <build_export_depend>message_runtime</build_export_depend>

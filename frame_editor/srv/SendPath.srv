@@ -1,0 +1,7 @@
+string name
+---
+bool success
+string message
+string name
+string kind
+string topic

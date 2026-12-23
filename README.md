@@ -16,6 +16,9 @@ frame editor rqt-plugin
 * Search filters stay active while you edit frames. Use **Settings** (gear icon) to dim or hide non-matching rows and choose colors for editable and external TF frames.
 
 * An optional RViz view shows axes, shapes, and names for frames visible in the editor. It works alongside the existing interactive marker.
+* The **Paths** tab (next to the Frames tab) stores frame routes and Cartesian paths in their own YAML file, draws checked routes in RViz, and lets you preview or publish a path as a trajectory message.
+
+![Paths tab with demo routes and trajectory samples](/frame_editor/etc/img/paths_editor.png "Paths tab")
 
 ![The rqt plugin frame_editor](/frame_editor/etc/img/rqt_frame_editor.png "The rqt plugin frame_editor")
 
@@ -103,13 +106,72 @@ To configure RViz yourself:
 1. Start the Frame Editor with its `rviz_follow_rows` private parameter set to `true` (the launch command above does this).
 2. Add a **MarkerArray** display for `/frame_editor_visible_markers` with queue size `1000`.
 3. Disable the stock **TF** display and the `/frame_editor_marker` shape display to avoid duplicate visuals. Keep **InteractiveMarkers** on `/frame_editor_interactive/update`.
-4. In the editor, open **Settings** (gear icon) → **RViz overlay** to toggle axes, shapes, names, and external TF frames, or to adjust axis scale and overlay alpha. Use the same dialog to set frame colors and filter style.
+4. In the editor, open **Settings** (gear icon) → **RViz overlay** to toggle axes, shapes, names, and external TF frames, or to adjust axis scale, path scale, and overlay alpha. **Path scale** changes the thickness and size of path lines, waypoint markers, preview axes, and path labels; `1.0` is the default. Use the same dialog to set frame colors and filter style.
 
 ![RViz overlay settings](/frame_editor/etc/img/rviz_overlay_settings.gif "RViz overlay settings")
 
 If the TF tree contains many frames, turn off **Include external TF frames** or use the right TF tree's search with `filter_style:=hide` to draw fewer frames. The overlay republishes the visible set every two seconds. RViz follows frame motion through TF, so moving or dragging a frame does not itself trigger a full republish.
 
 Without the option, `roslaunch frame_editor frame_editor.launch` starts the stock RViz view (`frame_editor.rviz`) with **TF**, shapes on `/frame_editor_marker`, and the interactive marker.
+
+#### Paths and trajectories
+
+The **Paths** tab (next to the Frames tab) edits route files for RViz previews and trajectory messages.
+
+* Paths live in their own YAML file, separate from the Frames document. Use **New**, **Open...**, **Save**, and **Save As...** in the Paths tab to manage it; the file name at the top gets a `*` while it has unsaved changes, and New/Open ask whether to save first. New/Open/Save on the Frames tab never touch the Paths file.
+* The launch file takes a `paths_file` argument that loads a paths file at startup. The default, `frame_editor/etc/paths_demo.yaml`, contains six demo paths: four Cartesian curves and two frame routes. The frame routes reference the frames `target1`, `target2`, and `target3`; if those frames are not published in TF, their waypoint rows show `Missing` until they exist. The four Cartesian paths work without extra TF frames.
+
+There are two kinds of paths:
+
+* **Frame paths** (`kind: frames`) are an ordered list of TF frame names plus a total duration in seconds. Create one with **New Frame Path...** and edit it with **Add Frame...**, **Replace Frame...**, **Remove**, **Move Up**, and **Move Down** in the waypoint table (`#`, `Frame`, `Status`). The frame picker suggests `world`, the frames in the editor, and frames visible in the TF tree, and you can also type a name that does not exist yet; its status shows `Missing` until a transform for it appears.
+* **Cartesian paths** (`kind: cartesian`) are timed samples with position, orientation, and velocity, all expressed in the axes of a reference frame. Create one with **New Cartesian Trajectory...** and edit samples with **Add Sample...**, **Edit Sample...**, and **Remove Sample** in the sample table (`Time (s)`, `Position (m)`, `Orientation (x,y,z,w)`, `Velocity (m/s)`). Sample times must be strictly increasing; the dialog checks a new sample against its neighbors and leaves the old sample unchanged if the input is invalid. **Change Reference...** switches the reference frame and asks whether to keep the sample numbers as they are or rebase them so the poses stay where they are in world.
+
+Previewing and drawing:
+
+* Check a path's **Show** box to draw it in RViz, each with its own color. Frame paths draw lines between the consecutive resolved waypoints with numbered labels; Cartesian paths draw the full curve, placed where their reference frame is.
+
+![Checked routes drawn in RViz](/frame_editor/etc/img/paths_routes.png "Demo routes and preview triad in RViz")
+
+* **Play** previews the selected path in RViz as a moving axes triad. For Cartesian paths, a yellow arrow shows the sample's feed-forward velocity, and a `Feed-forward: <speed> m/s` readout shows its magnitude. **Pause** holds the current pose, **Stop** clears the preview, and the checkable **Loop** button repeats the path instead of stopping at the end. The preview is visualization only: it publishes no TF frames and does not command the robot. A frame path needs at least two waypoints and a Cartesian path at least two samples; if a waypoint or reference frame is missing, the reason is shown under the buttons instead of starting.
+
+![Path preview moving along a route in RViz](/frame_editor/etc/img/paths_preview.gif "Playing a path preview in RViz")
+
+* Routes and previews go out on the latched topics `/frame_editor_paths` and `/frame_editor_path_preview`. Both shipped RViz presets include enabled **MarkerArray** displays named **Frame editor paths** and **Path preview**. To set up RViz manually, add one **MarkerArray** display per topic with queue size `1000`. The **Path scale** in **Settings** (gear icon) → **RViz overlay** resizes the path lines, waypoint markers, preview axes, and labels.
+
+Publishing a path:
+
+* The **Publish Path** button sends the selected path as a `trajectory_msgs/MultiDOFJointTrajectory` message on the latched topic `/frame_editor/send_path`. Other nodes can trigger the same with the service, e.g. from a terminal:
+
+```
+rosservice call /frame_editor/send_path "{name: 'demo_loop'}"
+```
+
+* The message uses `world` as `header.frame_id` and carries the path name in `joint_names`, so the message says which path it is. Frame paths are sent with zero velocity; Cartesian paths keep the supplied velocity, rotated into world. The service responds with `success`, `message`, `name`, `kind`, and `topic`.
+
+Importing a ROS trajectory:
+
+* **Import ROS Trajectory...** is a one-shot, typed subscription to `trajectory_msgs/MultiDOFJointTrajectory`. Enter the topic name (blank or invalid names are rejected without subscribing), then either the first message received within five seconds is imported or **Cancel Import** cancels the wait. If nothing arrives, the status line says `No MultiDOFJointTrajectory received on <topic>`.
+* The message must have a nonblank `header.frame_id` (used as the reference frame), exactly one joint name (used as the new path name), at least one point, and exactly one transform and one velocity per point, with strictly increasing times. On success the path is appended to the current document, selected, and checked; if it is already loaded with that name, the name gets a ` (2)`-style suffix.
+
+A minimal valid paths file:
+
+```
+version: 1
+paths:
+  - name: Inspect frames
+    kind: frames
+    duration_s: 6.0
+    waypoints: [frame1, frame_axis, frame_sphere]
+  - name: Inspect curve
+    kind: cartesian
+    reference_frame: world
+    samples:
+      - {time_s: 0.0, position: [0.0, 0.0, 0.0], orientation: [0.0, 0.0, 0.0, 1.0], velocity: [0.0, 0.5, 0.0]}
+      - {time_s: 1.0, position: [0.0, 0.5, 0.0], orientation: [0.0, 0.0, 0.0, 1.0], velocity: [1.0, 0.5, 0.0]}
+      - {time_s: 3.0, position: [2.0, 1.5, 0.0], orientation: [0.0, 0.0, 0.0, 1.0], velocity: [1.0, 0.0, 0.0]}
+```
+
+Validation is strict, so the file is rejected (with the failing path or sample named) when any rule breaks: `version` must be the integer `1`, each path and sample must use exactly the fields listed above, orientations are four numbers in x, y, z, w order (normalized to unit length, zero is rejected), positions and velocities are three finite numbers, frame names are nonempty strings without whitespace, sample times are nonnegative and strictly increasing, and path names must be unique.
 
 #### A headless version is available through this launch file:
 

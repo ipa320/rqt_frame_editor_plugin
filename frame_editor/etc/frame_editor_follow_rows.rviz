@@ -85,6 +85,18 @@ Visualization Manager:
         Frame names: true
       Queue Size: 1000
       Value: true
+    - Class: rviz/MarkerArray
+      Enabled: true
+      Marker Topic: /frame_editor_paths
+      Name: Frame editor paths
+      Queue Size: 1000
+      Value: true
+    - Class: rviz/MarkerArray
+      Enabled: true
+      Marker Topic: /frame_editor_path_preview
+      Name: Path preview
+      Queue Size: 1000
+      Value: true
   Enabled: true
   Global Options:
     Background Color: 195; 195; 195

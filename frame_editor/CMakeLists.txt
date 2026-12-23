@@ -71,6 +71,7 @@ add_service_files(
   CopyFrame.srv
   LoadYaml.srv
   SaveYaml.srv
+  SendPath.srv
 )
 
 ## Generate actions in the 'action' folder
@@ -180,6 +181,12 @@ catkin_install_python(PROGRAMS
                       src/frame_editor/interface.py
                       src/frame_editor/interface_tf.py
                       src/frame_editor/project_plugin.py
+                      src/frame_editor/safe_yaml.py
+                      src/frame_editor/paths.py
+                      src/frame_editor/paths_panel.py
+                      src/frame_editor/paths_rviz.py
+                      src/frame_editor/path_preview.py
+                      src/frame_editor/path_ros_import.py
                       DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 
 install(FILES

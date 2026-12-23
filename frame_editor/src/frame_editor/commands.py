@@ -199,6 +199,7 @@ class Command_RenameElement(QUndoCommand):
 
         elements = [self.element] + changed_children
         self.editor.add_undo_level(level, elements)
+        self.editor.frame_renamed.emit(from_name, to_name)
 
     def redo(self):
         self._rename(self.old_name, self.new_name)

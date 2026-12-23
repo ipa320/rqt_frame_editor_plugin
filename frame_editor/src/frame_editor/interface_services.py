@@ -34,6 +34,7 @@ class FrameEditor_Services(Interface):
             ("~rename_frame", RenameFrame, self.callback_rename_frame),
             ("~load_yaml", LoadYaml, self.callback_load_yaml),
             ("~save_yaml", SaveYaml, self.callback_save_yaml),
+            ("~send_path", SendPath, self.callback_send_path),
         ]
 
         try:
@@ -62,6 +63,41 @@ class FrameEditor_Services(Interface):
                 handle.shutdown("frame editor closed")
             except Exception:
                 pass
+
+    def callback_send_path(self, request):
+        rospy.loginfo("> Request to send path '{}'".format(request.name))
+        response = SendPathResponse()
+        response.success = False
+        response.message = ""
+        response.name = ""
+        response.kind = ""
+        response.topic = ""
+        panel = getattr(self.editor, 'paths_panel', None)
+        if panel is None:
+            response.message = "Paths panel is not available"
+        else:
+            try:
+                result = panel.send_path(request.name)
+            except Exception as error:
+                result = (False, "Exception: {}".format(error))
+            if isinstance(result, dict):
+                response.success = bool(result.get('success', False))
+                response.message = str(result.get('message', ''))
+                response.name = str(result.get('name', ''))
+                response.kind = str(result.get('kind', ''))
+                response.topic = str(result.get('topic', ''))
+            elif isinstance(result, tuple) and len(result) == 2:
+                response.success = bool(result[0])
+                response.message = str(result[1])
+            else:
+                response.message = "Unexpected send_path result"
+        if response.success:
+            rospy.loginfo(
+                "> Sent path '{}' on {}".format(
+                    response.name, response.topic))
+        else:
+            rospy.logerr(" Error: {}".format(response.message))
+        return response
 
     def callback_align_frame(self, request):
         rospy.loginfo("> Request to align frame {} with frame {} mode {}".format(request.name, request.source_name, request.mode))
